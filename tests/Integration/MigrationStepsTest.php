@@ -7,6 +7,7 @@ namespace Rasuvaeff\Yii3OutboxDb\Tests\Integration;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority;
+use Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Lifecycle\AfterTest;
@@ -23,6 +24,7 @@ use Yiisoft\Test\Support\SimpleCache\MemorySimpleCache;
 #[Test]
 #[Covers(M260820000000AddOutboxClaimedAt::class)]
 #[Covers(M261003000000AddOutboxPriority::class)]
+#[Covers(M261223000000WidenOutboxPayload::class)]
 final class MigrationStepsTest
 {
     private ConnectionInterface $db;
@@ -83,6 +85,17 @@ final class MigrationStepsTest
         $this->runDown($migration);
 
         Assert::same($this->indexColumns('idx_outbox_priority'), []);
+    }
+
+    public function widenPayloadMigrationLeavesOtherDriversAlone(): void
+    {
+        $migration = new M261223000000WidenOutboxPayload();
+
+        // yiisoft/db-sqlite cannot alter a column, so an attempt would throw
+        $migration->up($this->builder);
+        $migration->down($this->builder);
+
+        Assert::same($this->db->getTableSchema('outbox', true)?->getColumn('payload')?->getDbType(), 'text');
     }
 
     private function runDown(M260820000000AddOutboxClaimedAt|M261003000000AddOutboxPriority $migration): void

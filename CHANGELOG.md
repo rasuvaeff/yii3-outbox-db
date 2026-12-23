@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 2.7.0 — 2026-12-23
 
+- Fixed: a payload over 65,535 bytes failed on MySQL and was **silently cut** on MariaDB, strict mode included: `save()` stored the length modulo 65,536. The new migration `M261223000000WidenOutboxPayload` widens `payload` to `LONGTEXT` on both; it skips a column already widened by hand and does nothing on PostgreSQL and SQLite. It rebuilds the table — see UPGRADE.md (#37).
+- Fixed: `examples/basic-usage.php` failed since 2.6.0, it did not apply the `priority` migration.
 - Mutation testing now counts code that tests execute but do not name in `#[Covers]` (`infection --with-uncovered`); overall MSI 88% to about 99% against minMsi 93. Added tests: `MigrationStepsTest` (claimed_at and priority migrations), claim batch filling by status, claim token format, single-statement empty `claim()`/`releaseStaleClaims()`, the release status guard under a concurrent change, non-string nullable row columns and non-string console options. The signatures of `findPending()`, `findFailed()`, `claim()`, `findStaleClaims()` and `releaseStaleClaims()` now list one parameter per line (no behaviour change).
 
 ## 2.6.1 — 2026-10-14
