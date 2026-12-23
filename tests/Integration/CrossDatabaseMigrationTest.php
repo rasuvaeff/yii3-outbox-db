@@ -11,6 +11,7 @@ use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority;
+use Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload;
 use Testo\Assert;
 use Testo\Codecov\CoversNothing;
 use Testo\Test;
@@ -62,6 +63,7 @@ final class CrossDatabaseMigrationTest
             $create->up($builder);
             $addClaimedAt->up($builder);
             $addPriority->up($builder);
+            $this->payloadIsWidenedOnceAndNeverNarrowed($database, $db, $builder);
 
             $schema = $db->getTableSchema('outbox', true);
             Assert::notNull($schema);
@@ -239,12 +241,41 @@ final class CrossDatabaseMigrationTest
         $db->createCommand()->delete('outbox')->execute();
     }
 
-    private function message(string $id, string $createdAt, int $priority = 0): OutboxMessage
+    /**
+     * `TEXT` ends at 65,535 bytes on MySQL and MariaDB, and `save()` on MariaDB
+     * cuts a longer payload without an error, so the payload is read back rather
+     * than only written (#37). Leaves the column widened.
+     */
+    private function payloadIsWidenedOnceAndNeverNarrowed(string $database, ConnectionInterface $db, MigrationBuilder $builder): void
+    {
+        $widen = new M261223000000WidenOutboxPayload();
+        $payloadType = static fn(): ?string => $db->getTableSchema('outbox', true)?->getColumn('payload')?->getDbType();
+
+        if ($database !== 'pgsql') {
+            $db->createCommand('ALTER TABLE outbox MODIFY payload MEDIUMTEXT NOT NULL')->execute();
+            $widen->up($builder);
+            Assert::same($payloadType(), 'mediumtext');
+            $db->createCommand('ALTER TABLE outbox MODIFY payload TEXT NOT NULL')->execute();
+        }
+
+        $widen->up($builder);
+        $widen->down($builder);
+        Assert::same($payloadType(), $database === 'pgsql' ? 'text' : 'longtext');
+        Assert::true($db->getTableSchema('outbox', true)?->getColumn('payload')?->isNotNull());
+
+        $payload = str_repeat('a', 70_000);
+        $storage = new DbOutboxStorage(db: $db);
+        $storage->save($this->message('long', '2026-06-11 12:00:00', payload: $payload));
+        Assert::true($storage->getById('long')?->getPayload() === $payload);
+        $db->createCommand()->delete('outbox')->execute();
+    }
+
+    private function message(string $id, string $createdAt, int $priority = 0, string $payload = '{"experiment":"x"}'): OutboxMessage
     {
         return new OutboxMessage(
             id: $id,
             type: 'ab.exposure',
-            payload: '{"experiment":"x"}',
+            payload: $payload,
             status: OutboxStatus::Pending,
             createdAt: new \DateTimeImmutable($createdAt),
             priority: $priority,

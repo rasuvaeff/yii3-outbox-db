@@ -12,6 +12,8 @@ use Rasuvaeff\Yii3Outbox\RetryPolicy;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
+use Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority;
+use Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload;
 use Yiisoft\Db\Cache\SchemaCache;
 use Yiisoft\Db\Migration\Informer\NullMigrationInformer;
 use Yiisoft\Db\Migration\MigrationBuilder;
@@ -37,6 +39,8 @@ $db->open();
 $builder = new MigrationBuilder(db: $db, informer: new NullMigrationInformer());
 (new M260611000000CreateOutboxTable())->up($builder);
 (new M260820000000AddOutboxClaimedAt())->up($builder);
+(new M261003000000AddOutboxPriority())->up($builder);
+(new M261223000000WidenOutboxPayload())->up($builder);
 
 $storage = new DbOutboxStorage(db: $db, clock: $clock);
 $outbox = new Outbox(storage: $storage, clock: $clock);

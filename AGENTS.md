@@ -18,6 +18,9 @@ Public API:
 - `Migration\M260611000000CreateOutboxTable` — the `outbox` table.
 - `Migration\M260820000000AddOutboxClaimedAt` — `claimed_at` + the processing
   index, which stale-claim recovery needs.
+- `Migration\M261003000000AddOutboxPriority` — `priority` + the claim-order index.
+- `Migration\M261223000000WidenOutboxPayload` — `payload` to `LONGTEXT`, MySQL
+  driver only.
 
 The core contracts (`Outbox`, `OutboxMessage`, `StorageInterface`, `RetryPolicy`,
 `Processor`) live in `rasuvaeff/yii3-outbox`.
@@ -71,6 +74,12 @@ make release-check
   identifier); keep the direction, an ascending index brings the full-backlog
   filesort back. `toColumns()` always writes `priority`, so the migration is
   mandatory before the code.
+- **MariaDB cuts an over-long value silently in an upsert.** `save()` is
+  `INSERT ... SELECT` from a derived table, and there MariaDB stores a `TEXT`
+  value's length modulo 65,536 with no error, strict mode or not; MySQL and a
+  plain `INSERT` fail with 1406. A new unbounded column therefore needs
+  `longtext` on the MySQL driver, and `CrossDatabaseMigrationTest` must write
+  past 65,535 bytes through `save()`.
 - **The table name is a VO, not a string, because `Injector` cannot resolve a
   scalar.** `yiisoft/db-migration` builds migrations via `Injector::make()`,
   which resolves arguments by name or by type from the container and never reads

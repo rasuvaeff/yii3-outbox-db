@@ -89,12 +89,11 @@ composer require rasuvaeff/yii3-outbox-db
 - Migrations: `M260611000000CreateOutboxTable`, then
   `M260820000000AddOutboxClaimedAt` (adds `claimed_at` + processing index;
   `down()` is MySQL/PostgreSQL only, SQLite cannot drop a column).
-- `payload` is `TEXT`: unbounded on PostgreSQL/SQLite, 65,535 bytes on MySQL.
-  Not widened by a migration on purpose; `ALTER TABLE <your table> MODIFY
-  payload MEDIUMTEXT NOT NULL` if your events need it (the table is
-  `table_prefix` + `table` from params, `outbox` by default). Over the limit:
-  MySQL strict mode fails the insert and takes the business transaction with it;
-  a permissive mode truncates silently and publishes the remains.
+- `payload` is `TEXT` on PostgreSQL/SQLite (unbounded), `LONGTEXT` on
+  MySQL/MariaDB after `M261223000000WidenOutboxPayload`. Without that migration
+  the limit is 65,535 bytes: MySQL fails the insert and the business transaction
+  with it; MariaDB's `save()` silently stores the length modulo 65,536, strict
+  mode included. The migration skips a column already widened by hand.
 - `DbOutboxStorage` takes an optional `Psr\Clock\ClockInterface` (used for
   `claimed_at`); without one it reads the system clock in UTC.
 - Datetimes stored as `Y-m-d H:i:s` UTC strings.
@@ -133,7 +132,8 @@ $guarded = new DbOutboxStorage(db: $connection, requireTransaction: true); // de
 
 Classes: `Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable`,
 then `Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt`,
-then `Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority`
+then `Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority`,
+then `Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload`
 (namespaced since 2.0). Register BY NAMESPACE:
 
 ```php

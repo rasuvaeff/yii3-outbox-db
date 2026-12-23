@@ -78,9 +78,12 @@ Migrations, in order:
 | `M260611000000CreateOutboxTable` | creates the table and the pending index |
 | `M260820000000AddOutboxClaimedAt` | adds `claimed_at` and the processing index, for stale-claim recovery |
 | `M261003000000AddOutboxPriority` | adds `priority` (`SMALLINT NOT NULL DEFAULT 0`) and the `(status, priority DESC, created_at)` index the claim scans |
+| `M261223000000WidenOutboxPayload` | MySQL and MariaDB only: widens `payload` from `TEXT` to `LONGTEXT` |
 
 `down()` of `M260820000000AddOutboxClaimedAt` and `M261003000000AddOutboxPriority`
 works on MySQL and PostgreSQL only — `yiisoft/db-sqlite` cannot drop a column.
+`down()` of `M261223000000WidenOutboxPayload` keeps the wider column: narrowing it
+could cut stored messages.
 
 #### Message priority
 
@@ -100,25 +103,24 @@ writes `priority` (see UPGRADE.md).
 
 #### Payload size
 
-`payload` is `TEXT`. PostgreSQL and SQLite treat that as unbounded; **MySQL
-caps it at 65,535 bytes**. That ceiling is generous for a domain event — an
-outbox payload should carry a reference, not a blob — so the schema does not
-force a table rebuild on every MySQL installation to raise it. If your events
-genuinely need more, widen the column yourself once:
+`payload` is `TEXT` on PostgreSQL and SQLite, where it is unbounded, and
+`LONGTEXT` on MySQL and MariaDB. There `TEXT` ends at 65,535 bytes, so
+`M261223000000WidenOutboxPayload` widens the column. What an unmigrated table
+does with a longer payload:
 
-```sql
--- Substitute your configured table: `table_prefix` + `table` from params,
--- `outbox` by default.
-ALTER TABLE outbox MODIFY payload MEDIUMTEXT NOT NULL;
-```
+| Server, strict mode | `Outbox::record()` |
+|---|---|
+| MySQL | fails with error 1406; your business transaction rolls back with it |
+| MariaDB | **stores the length modulo 65,536 without an error**: 70,000 bytes become 4,464, and 65,536 become an empty payload |
 
-Know what the limit does if you hit it: in MySQL's strict mode (the default
-since 5.7) the insert fails, and because `Outbox::record()` runs inside your
-business transaction, that failure rolls back the business write too. In a
-permissive mode the payload is silently truncated instead, and the message is
-published with whatever survived the cut — a JSON payload will almost always be
-left unparseable, and one that does parse is worse, because the consumer accepts
-a corrupted event without noticing.
+MariaDB cuts silently because `save()` is an `INSERT ... SELECT` upsert.
+`Outbox::recordMany()` uses a plain `INSERT` and fails there as on MySQL.
+
+The migration changes only a `text` column: one you already widened by hand
+stays as it is and is not rebuilt. Changing the type rebuilds the table and
+blocks writes meanwhile, so purge published messages first and run it at a quiet
+time — see [UPGRADE.md](UPGRADE.md). An outbox payload should still carry a
+reference, not a blob; `max_allowed_packet` limits it as well.
 
 > **The DI entry point is `MigrationService`, not the migration class.**
 > Registering the namespace on `MigrationService::setSourceNamespaces()`, as

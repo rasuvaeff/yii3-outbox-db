@@ -1,5 +1,30 @@
 # Upgrade guide
 
+## 2.6 → unreleased
+
+### MySQL and MariaDB: widen `payload`
+
+```bash
+./yii migrate:up
+```
+
+`M261223000000WidenOutboxPayload` changes `payload` from `TEXT` to `LONGTEXT`. It
+does nothing on PostgreSQL and SQLite, nor on a column you already widened. The
+order against the code deploy does not matter.
+
+The type change rebuilds the table and blocks writes until it is done, and
+`Outbox::record()` writes inside your business transactions. Purge published
+messages first, then run it at a quiet time.
+
+On MariaDB, messages over 65,535 bytes recorded through `Outbox::record()` were
+stored cut, without an error. The migration cannot restore them. A cut payload
+that was JSON no longer parses, so this finds the ones still in the table (the
+name is `table_prefix` + `table` from params):
+
+```sql
+SELECT id, type, status, created_at FROM outbox WHERE NOT JSON_VALID(payload);
+```
+
 ## 2.5 → 2.6
 
 Adds message priority (`rasuvaeff/yii3-outbox` ^1.8). Every insert writes the
