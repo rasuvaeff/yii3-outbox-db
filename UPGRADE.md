@@ -1,6 +1,6 @@
 # Upgrade guide
 
-## 2.6 → unreleased
+## 2.6 → 2.7
 
 ### MySQL and MariaDB: widen `payload`
 

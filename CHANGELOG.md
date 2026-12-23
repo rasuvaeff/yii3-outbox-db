@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.7.0 — 2026-12-23
 
 - Fixed: a payload over 65,535 bytes failed on MySQL and was **silently cut** on MariaDB, strict mode included: `save()` stored the length modulo 65,536. The new migration `M261223000000WidenOutboxPayload` widens `payload` to `LONGTEXT` on both; it skips a column already widened by hand and does nothing on PostgreSQL and SQLite. It rebuilds the table — see UPGRADE.md (#37).
 - Fixed: `examples/basic-usage.php` failed since 2.6.0, it did not apply the `priority` migration.
