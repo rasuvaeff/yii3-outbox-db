@@ -4,12 +4,12 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3OutboxDb\Tests;
 
+use Rasuvaeff\Outbox\OutboxMessage;
+use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\PropertyTesting\ArbitraryInterface;
 use Rasuvaeff\PropertyTesting\Classify;
 use Rasuvaeff\PropertyTesting\Gen;
 use Rasuvaeff\PropertyTesting\Property;
-use Rasuvaeff\Yii3Outbox\OutboxMessage;
-use Rasuvaeff\Yii3Outbox\OutboxStatus;
 use Rasuvaeff\Yii3OutboxDb\Exception\InvalidOutboxRowException;
 use Rasuvaeff\Yii3OutboxDb\OutboxRowMapper;
 use Testo\Assert;

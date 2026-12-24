@@ -4,15 +4,14 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3OutboxDb\Tests\Integration\Console;
 
-use Rasuvaeff\Yii3Outbox\InMemoryStorage;
-use Rasuvaeff\Yii3Outbox\OutboxMessage;
-use Rasuvaeff\Yii3Outbox\OutboxStatus;
-use Rasuvaeff\Yii3Outbox\RequeueableStorageInterface;
-use Rasuvaeff\Yii3Outbox\StorageInterface;
+use Rasuvaeff\Outbox\InMemoryStorage;
+use Rasuvaeff\Outbox\OutboxMessage;
+use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\Yii3OutboxDb\Console\PurgeOutboxCommand;
 use Rasuvaeff\Yii3OutboxDb\Console\ReleaseStaleOutboxClaimsCommand;
 use Rasuvaeff\Yii3OutboxDb\Console\RequeueFailedOutboxCommand;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
+use Rasuvaeff\Yii3OutboxDb\Tests\Support\RecordingStorage;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 use Testo\Assert;
@@ -162,12 +161,14 @@ final class OutboxCommandsTest
         Assert::notNull($this->storage->getById('pub'));
     }
 
-    public function purgeRefusesAStorageThatIsNotTheDbOne(): void
+    public function purgeWorksWithAnyManageableStorage(): void
     {
-        $tester = new CommandTester(new PurgeOutboxCommand(new InMemoryStorage()));
+        $memory = new InMemoryStorage();
+        $memory->save($this->message('pub', OutboxStatus::Published, '2026-06-11 10:00:00'));
+        $tester = new CommandTester(new PurgeOutboxCommand($memory));
 
-        Assert::same($tester->execute([]), Command::INVALID);
-        Assert::true(str_contains($tester->getDisplay(), 'outbox:purge needs Rasuvaeff\Yii3OutboxDb\DbOutboxStorage, got Rasuvaeff\Yii3Outbox\InMemoryStorage'));
+        Assert::same($tester->execute([]), Command::SUCCESS);
+        Assert::null($memory->getById('pub'));
     }
 
     // --- outbox:release-stale -----------------------------------------------
@@ -177,8 +178,8 @@ final class OutboxCommandsTest
         $this->save('stale', OutboxStatus::Pending, '2026-06-11 10:00:00');
         $this->save('fresh', OutboxStatus::Pending, '2026-06-11 10:00:00');
         // claimed at 11:00 and 11:55 respectively
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:00:00'))))->claim(limit: 1);
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:55:00'))))->claim(limit: 1);
+        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:00:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 1);
+        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:55:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 1);
         $tester = $this->releaseStale();
 
         Assert::same($tester->execute(['--claimed-before' => '30m']), Command::SUCCESS);
@@ -192,8 +193,8 @@ final class OutboxCommandsTest
     {
         $this->save('a', OutboxStatus::Pending, '2026-06-11 10:00:00');
         $this->save('b', OutboxStatus::Pending, '2026-06-11 10:00:00');
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:44:00'))))->claim(limit: 1);
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:46:00'))))->claim(limit: 1);
+        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:44:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 1);
+        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:46:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 1);
         $tester = $this->releaseStale();
 
         $tester->execute([]);
@@ -207,7 +208,7 @@ final class OutboxCommandsTest
     {
         $this->save('a', OutboxStatus::Pending, '2026-06-11 10:00:00');
         $this->save('b', OutboxStatus::Pending, '2026-06-11 10:01:00');
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:00:00'))))->claim();
+        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:00:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000);
         $tester = $this->releaseStale();
 
         $tester->execute(['--limit' => '1']);
@@ -240,19 +241,11 @@ final class OutboxCommandsTest
     {
         $this->save('a', OutboxStatus::Pending, '2026-06-11 10:00:00');
         // claimed "now" by the storage's own frozen clock, which is years ago
-        $this->storage->claim();
+        $this->storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000);
         $tester = new CommandTester(new ReleaseStaleOutboxClaimsCommand($this->storage));
 
         Assert::same($tester->execute(['--claimed-before' => '1m']), Command::SUCCESS);
         Assert::true(str_contains($tester->getDisplay(), 'Released 1 stale outbox claim(s)'));
-    }
-
-    public function releaseStaleRefusesAStorageThatIsNotTheDbOne(): void
-    {
-        $tester = new CommandTester(new ReleaseStaleOutboxClaimsCommand(new InMemoryStorage()));
-
-        Assert::same($tester->execute([]), Command::INVALID);
-        Assert::true(str_contains($tester->getDisplay(), 'outbox:release-stale needs'));
     }
 
     // --- outbox:requeue -----------------------------------------------------
@@ -292,50 +285,14 @@ final class OutboxCommandsTest
 
     public function requeuePassesACleanTypeListAndTheLimitToTheStorage(): void
     {
-        $recording = new class implements RequeueableStorageInterface {
-            /** @var list<array{list<string>, int}> */
-            public array $calls = [];
-
-            public function findFailed(array $types = [], int $limit = 1000): array
-            {
-                $this->calls[] = [$types, $limit];
-
-                return [];
-            }
-
-            public function requeue(OutboxMessage $message): bool
-            {
-                return true;
-            }
-
-            public function save(OutboxMessage $message): void {}
-
-            public function findPending(array $types = [], int $limit = 1000): array
-            {
-                return [];
-            }
-
-            public function claim(array $types = [], int $limit = 1000): array
-            {
-                return [];
-            }
-
-            public function markPublished(OutboxMessage $message): void {}
-
-            public function markFailed(OutboxMessage $message): void {}
-
-            public function getById(string $id): ?OutboxMessage
-            {
-                return null;
-            }
-        };
+        $recording = new RecordingStorage();
         $tester = new CommandTester(new RequeueFailedOutboxCommand($recording));
 
         $tester->execute(['--type' => ['', 'a', '', 'b'], '--limit' => '7']);
 
         // empty values dropped, keys renumbered: a list, exactly as the
         // interface documents the parameter
-        Assert::same($recording->calls, [[['a', 'b'], 7]]);
+        Assert::same($recording->findFailedCalls, [[['a', 'b'], 7]]);
     }
 
     public function requeueIgnoresEmptyTypeValues(): void
@@ -357,7 +314,7 @@ final class OutboxCommandsTest
         Assert::true(str_contains($tester->getDisplay(), '--limit must be a positive integer'));
     }
 
-    public function requeueWorksWithAnyRequeueableStorage(): void
+    public function requeueWorksWithAnyManageableStorage(): void
     {
         $memory = new InMemoryStorage();
         $memory->save($this->message('f', OutboxStatus::Failed, '2026-06-11 10:00:00'));
@@ -365,36 +322,6 @@ final class OutboxCommandsTest
 
         Assert::same($tester->execute([]), Command::SUCCESS);
         Assert::same($memory->getById('f')?->getStatus(), OutboxStatus::Pending);
-    }
-
-    public function requeueRefusesAStorageThatCannotRequeue(): void
-    {
-        $plain = new class implements StorageInterface {
-            public function save(OutboxMessage $message): void {}
-
-            public function findPending(array $types = [], int $limit = 1000): array
-            {
-                return [];
-            }
-
-            public function claim(array $types = [], int $limit = 1000): array
-            {
-                return [];
-            }
-
-            public function markPublished(OutboxMessage $message): void {}
-
-            public function markFailed(OutboxMessage $message): void {}
-
-            public function getById(string $id): ?OutboxMessage
-            {
-                return null;
-            }
-        };
-        $tester = new CommandTester(new RequeueFailedOutboxCommand($plain));
-
-        Assert::same($tester->execute([]), Command::INVALID);
-        Assert::true(str_contains($tester->getDisplay(), 'outbox:requeue needs a Rasuvaeff\Yii3Outbox\RequeueableStorageInterface'));
     }
 
     // --- helpers ------------------------------------------------------------

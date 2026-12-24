@@ -6,9 +6,8 @@ namespace Rasuvaeff\Yii3OutboxDb\Console;
 
 use InvalidArgumentException;
 use Psr\Clock\ClockInterface;
-use Rasuvaeff\Yii3Outbox\OutboxStatus;
-use Rasuvaeff\Yii3Outbox\StorageInterface;
-use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
+use Rasuvaeff\Outbox\ManageableStorageInterface;
+use Rasuvaeff\Outbox\OutboxStatus;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -17,7 +16,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 /**
  * Retention: deletes `Published` (or `Failed`) rows, optionally only those
- * older than an age, through {@see DbOutboxStorage::deleteByStatus()}.
+ * older than an age, through {@see ManageableStorageInterface::deleteByStatus()}.
  *
  * `Pending` and `Processing` rows are never a purge target — the former are
  * work not yet done, the latter belong to a worker (or to
@@ -29,7 +28,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 final class PurgeOutboxCommand extends Command
 {
     public function __construct(
-        private readonly StorageInterface $storage,
+        private readonly ManageableStorageInterface $storage,
         private readonly ?ClockInterface $clock = null,
     ) {
         parent::__construct();
@@ -46,12 +45,6 @@ final class PurgeOutboxCommand extends Command
     #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        if (!$this->storage instanceof DbOutboxStorage) {
-            $output->writeln(sprintf('<error>outbox:purge needs %s, got %s</error>', DbOutboxStorage::class, $this->storage::class));
-
-            return Command::INVALID;
-        }
-
         $statusOption = $input->getOptions()['status'] ?? null;
 
         if (!is_string($statusOption)) {

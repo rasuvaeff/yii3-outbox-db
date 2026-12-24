@@ -5,8 +5,9 @@ declare(strict_types=1);
 namespace Rasuvaeff\Yii3OutboxDb\Tests\Integration;
 
 use Psr\Clock\ClockInterface;
-use Rasuvaeff\Yii3Outbox\OutboxMessage;
-use Rasuvaeff\Yii3Outbox\OutboxStatus;
+use Rasuvaeff\Outbox\OutboxMessage;
+use Rasuvaeff\Outbox\OutboxStatus;
+use Rasuvaeff\OutboxTesting\StorageContract;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
@@ -124,6 +125,55 @@ final class CrossDatabaseMigrationTest
     }
 
     /**
+     * The whole storage contract of `rasuvaeff/outbox-testing` on the
+     * configured server, under both policies for an acknowledged row. What
+     * differs between engines here is what the fences rest on: the row count
+     * an `UPDATE` reports, and how a `WHERE` on a nullable `claimed_by`
+     * compares.
+     */
+    public function storageMeetsTheContractOnTheConfiguredDatabase(): void
+    {
+        $database = getenv('OUTBOX_TEST_DB');
+
+        if (!\in_array($database, ['mysql', 'mariadb', 'pgsql'], strict: true)) {
+            Assert::true($database === false || $database === '');
+
+            return;
+        }
+
+        $db = $this->connection($database);
+        $db->open();
+        $passed = 0;
+
+        try {
+            $db->createCommand('DROP TABLE IF EXISTS outbox')->execute();
+            $builder = new MigrationBuilder(db: $db, informer: new NullMigrationInformer());
+            (new M260611000000CreateOutboxTable())->up($builder);
+            (new M260820000000AddOutboxClaimedAt())->up($builder);
+            (new M261003000000AddOutboxPriority())->up($builder);
+            (new M261223000000WidenOutboxPayload())->up($builder);
+
+            foreach ([false, true] as $deletePublished) {
+                $factory = static function (ClockInterface $clock) use ($db, $deletePublished): DbOutboxStorage {
+                    $db->createCommand()->delete('outbox')->execute();
+
+                    return new DbOutboxStorage(db: $db, clock: $clock, deletePublished: $deletePublished);
+                };
+
+                foreach ([...StorageContract::scenarios(), ...StorageContract::manageableScenarios()] as $scenario) {
+                    $scenario->run($factory);
+                    $passed++;
+                }
+            }
+        } finally {
+            $db->createCommand('DROP TABLE IF EXISTS outbox')->execute();
+            $db->close();
+        }
+
+        Assert::same($passed, 72);
+    }
+
+    /**
      * With `skipLocked: true` a claim does not wait for rows another
      * transaction holds locked: a second connection locks one pending row
      * with `FOR UPDATE`, and the claim takes the others at once rather than
@@ -149,7 +199,7 @@ final class CrossDatabaseMigrationTest
             Assert::same($held, ['locked']);
 
             $started = microtime(as_float: true);
-            $claimed = $storage->claim(limit: 10);
+            $claimed = $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 10);
             $elapsed = microtime(as_float: true) - $started;
 
             Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['free-1', 'free-2']);
@@ -160,7 +210,7 @@ final class CrossDatabaseMigrationTest
             $other->close();
         }
 
-        $afterUnlock = $storage->claim(limit: 10);
+        $afterUnlock = $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 10);
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $afterUnlock), ['locked']);
     }
 
@@ -208,7 +258,7 @@ final class CrossDatabaseMigrationTest
                 $this->message('left-2', '2026-10-14 11:00:02'),
             ]);
 
-            $claimed = $storage->claim(limit: 10);
+            $claimed = $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 10);
 
             Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['left-1', 'left-2']);
             Assert::same((new Query($db))->select('claimed_by')->from('outbox')->where(['id' => 'taken'])->scalar(), 'competitor');
@@ -234,7 +284,7 @@ final class CrossDatabaseMigrationTest
             $this->message('p-bulk-new', '2026-10-03 10:00:03'),
         ]);
 
-        $claimed = $storage->claim(limit: 3);
+        $claimed = $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 3);
 
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['p-urgent-old', 'p-urgent-new', 'p-bulk-old']);
         Assert::same($storage->getById('p-urgent-old')?->getPriority(), 10);

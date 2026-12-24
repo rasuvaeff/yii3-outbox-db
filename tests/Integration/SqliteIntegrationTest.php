@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3OutboxDb\Tests\Integration;
 
-use Rasuvaeff\Yii3Outbox\OutboxMessage;
-use Rasuvaeff\Yii3Outbox\OutboxStatus;
+use Rasuvaeff\Outbox\OutboxMessage;
+use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 use Rasuvaeff\Yii3OutboxDb\Exception\InvalidOutboxRowException;
 use Rasuvaeff\Yii3OutboxDb\Exception\OutboxWriteOutsideTransactionException;
@@ -190,7 +190,7 @@ final class SqliteIntegrationTest
             $storage->save($this->pending(id: $id, type: 'ab.exposure', createdAt: '2026-06-11 12:0' . $index . ':00'));
         }
 
-        $claimed = $storage->claim();
+        $claimed = self::claim($storage);
         $attemptedAt = new \DateTimeImmutable('2026-06-11 12:05:00');
         $batch = array_map(static fn(OutboxMessage $m): OutboxMessage => $m->withAttempt($attemptedAt), \array_slice($claimed, 0, 2));
 
@@ -225,7 +225,7 @@ final class SqliteIntegrationTest
         $storage->save($this->attempted(id: 'twice-same', attempts: 2, lastAttemptAt: '2026-06-11 11:30:00'));
         $storage->save($this->pending(id: 'fresh', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
         $storage->save($this->pending(id: 'fresh-too', type: 'ab.exposure', createdAt: '2026-06-11 12:01:00'));
-        $claimed = $storage->claim();
+        $claimed = self::claim($storage);
 
         $profiler = new CountingProfiler();
         $this->db->setProfiler($profiler);
@@ -261,7 +261,7 @@ final class SqliteIntegrationTest
             $storage->save($this->pending(id: $id, type: 'ab.exposure', createdAt: '2026-06-11 12:0' . $index . ':00'));
         }
 
-        $claimed = $storage->claim();
+        $claimed = self::claim($storage);
 
         $profiler = new CountingProfiler();
         $this->db->setProfiler($profiler);
@@ -280,7 +280,7 @@ final class SqliteIntegrationTest
     {
         $storage = $this->createStorage(deletePublished: $deletePublished);
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
-        $storage->claim();
+        self::claim($storage);
 
         $profiler = new CountingProfiler();
         $this->db->setProfiler($profiler);
@@ -305,9 +305,9 @@ final class SqliteIntegrationTest
         $second = $this->createStorage(now: '2026-08-20 10:20:00', deletePublished: $deletePublished);
         $first->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
 
-        $batch = $first->claim();
+        $batch = self::claim($first);
         Assert::same($first->releaseStaleClaims(new \DateTimeImmutable('2026-08-20 10:15:00')), 1);
-        $reclaimed = $second->claim();
+        $reclaimed = self::claim($second);
         Assert::count($reclaimed, 1);
 
         $first->markPublishedBatch($batch);
@@ -351,7 +351,7 @@ final class SqliteIntegrationTest
         $storage->save($this->pending(id: 'b', type: 'ab.exposure', createdAt: '2026-06-11 12:02:00'));
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 12:01:00'));
 
-        $claimed = $storage->claim();
+        $claimed = self::claim($storage);
 
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['a', 'b']);
 
@@ -370,7 +370,7 @@ final class SqliteIntegrationTest
             $storage->save($this->pending(id: 'm' . $i, type: 'ab.exposure', createdAt: '2026-06-11 12:0' . $i . ':00'));
         }
 
-        $claimed = $storage->claim(limit: 2);
+        $claimed = self::claim($storage, limit: 2);
 
         Assert::count($claimed, 2);
         Assert::count($storage->findPending(), 2);
@@ -383,7 +383,7 @@ final class SqliteIntegrationTest
         $storage->save($this->pending(id: 'exp', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
         $storage->save($this->pending(id: 'order', type: 'order.created', createdAt: '2026-06-11 12:01:00'));
 
-        $claimed = $storage->claim(types: ['ab.exposure']);
+        $claimed = self::claim($storage, types: ['ab.exposure']);
 
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['exp']);
         Assert::count($storage->findPending(), 1);
@@ -395,26 +395,114 @@ final class SqliteIntegrationTest
 
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
 
-        $storage->claim();
-        $second = $storage->claim();
+        self::claim($storage);
+        $second = self::claim($storage);
 
         Assert::same($second, []);
     }
 
-    public function saveWithPendingStatusClearsClaimedBy(): void
+    public function releaseClearsTheClaimInOneStatement(): void
+    {
+        $storage = $this->createStorage(now: '2026-06-11 12:01:00');
+        $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
+        $claimed = self::claim($storage);
+        Assert::count($claimed, 1);
+        $profiler = new CountingProfiler();
+        $this->db->setProfiler($profiler);
+
+        Assert::true($storage->release($claimed[0]->withAttempt(new \DateTimeImmutable('2026-06-11 12:02:00'))));
+
+        Assert::same($profiler->statements, 1);
+        $this->db->setProfiler(null);
+        $rows = iterator_to_array($this->allRows());
+        Assert::same($rows[0]['status'], 'pending');
+        Assert::same((int) $rows[0]['attempts'], 1);
+        Assert::same($rows[0]['last_attempt_at'], '2026-06-11 12:02:00');
+        Assert::null($rows[0]['claimed_by']);
+        Assert::null($rows[0]['claimed_at']);
+    }
+
+    public function claimedMessagesCarryTheTokenWrittenToTheRow(): void
     {
         $storage = $this->createStorage();
-        $message = $this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00');
-        $storage->save($message);
+        $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
+        $storage->save($this->pending(id: 'b', type: 'ab.exposure', createdAt: '2026-06-11 12:01:00'));
 
-        $claimed = $storage->claim();
-        Assert::count($claimed, 1);
+        $claimed = self::claim($storage);
 
-        $storage->save($claimed[0]->withStatus(OutboxStatus::Pending));
+        $rows = iterator_to_array($this->allRows());
+        Assert::same($claimed[0]->getClaimToken(), $rows[0]['claimed_by']);
+        Assert::same($claimed[1]->getClaimToken(), $rows[0]['claimed_by']);
+        Assert::null($storage->getById('a')?->getClaimToken());
+    }
 
-        $reclaimed = $storage->claim();
-        Assert::count($reclaimed, 1);
-        Assert::same($reclaimed[0]->getId(), 'a');
+    /**
+     * The defect the claim token exists for: a worker that lost its claim to
+     * the stale-claim cron comes back late and reports a failure. The row
+     * another worker published meanwhile must stay published.
+     */
+    #[DataProvider('deletePublishedProvider')]
+    public function aLateWorkerCannotUndoAPublishedMessage(bool $deletePublished): void
+    {
+        $late = $this->createStorage(now: '2026-06-11 12:00:00', deletePublished: $deletePublished);
+        $current = $this->createStorage(now: '2026-06-11 13:00:00', deletePublished: $deletePublished);
+        $late->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 11:00:00'));
+
+        $stuck = self::claim($late);
+        Assert::same($current->releaseStaleClaims(new \DateTimeImmutable('2026-06-11 12:30:00')), 1);
+        $current->markPublished(self::claim($current)[0]);
+
+        Assert::false($late->release($stuck[0]));
+        Assert::false($late->markFailed($stuck[0]));
+
+        $rows = iterator_to_array($this->allRows());
+        Assert::same(array_column($rows, 'status'), $deletePublished ? [] : ['published']);
+    }
+
+    /**
+     * A row erased while a worker was delivering it — `deleteByAggregate()` in
+     * the transaction that forgets a user — is not written back by any of the
+     * worker's outcomes.
+     */
+    #[DataProvider('deletePublishedProvider')]
+    public function anErasedRowIsNotWrittenBackByTheWorker(bool $deletePublished): void
+    {
+        $storage = $this->createStorage(deletePublished: $deletePublished);
+
+        foreach (['a', 'b', 'c', 'd'] as $id) {
+            $storage->save(new OutboxMessage(
+                id: $id,
+                type: 'user.exported',
+                payload: '{"email":"someone@example.com"}',
+                status: OutboxStatus::Pending,
+                createdAt: new \DateTimeImmutable('2026-06-11 12:00:00'),
+                aggregateId: 'user-7',
+            ));
+        }
+
+        $claimed = self::claim($storage);
+        Assert::same($storage->deleteByAggregate(['user-7']), 4);
+
+        Assert::false($storage->release($claimed[0]));
+        Assert::false($storage->markFailed($claimed[1]));
+        $storage->markPublished($claimed[2]);
+        $storage->markPublishedBatch([$claimed[3]]);
+
+        Assert::count(iterator_to_array($this->allRows()), 0);
+    }
+
+    public function deleteByAggregateRunsOneStatementAndNoneForAnEmptyList(): void
+    {
+        $storage = $this->createStorage();
+        $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
+        $profiler = new CountingProfiler();
+        $this->db->setProfiler($profiler);
+
+        Assert::same($storage->deleteByAggregate([]), 0);
+        Assert::same($profiler->statements, 0);
+
+        Assert::same($storage->deleteByAggregate(['user-7'], ['ab.exposure']), 0);
+        Assert::same($profiler->statements, 1);
     }
 
     public function deleteByStatusRemovesMatchingRows(): void
@@ -630,7 +718,7 @@ final class SqliteIntegrationTest
         // claim fails loudly instead of silently ignoring the option.
         Expect::exception(NotSupportedException::class);
 
-        $storage->claim();
+        self::claim($storage);
     }
 
     public function skipLockedLeavesSavesAndReadsUntouched(): void
@@ -663,7 +751,7 @@ final class SqliteIntegrationTest
 
         Expect::exception(OutboxWriteOutsideTransactionException::class);
 
-        // the existence check is per id, not "is the table empty"
+        // the check is about the transaction, not about what the table holds
         $storage->save($this->pending(id: 'new', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
     }
 
@@ -710,11 +798,13 @@ final class SqliteIntegrationTest
             $storage->save($message);
         });
 
-        // What Processor does between attempts: no transaction, existing row.
-        $storage->save($message->withAttempt(new \DateTimeImmutable('2026-06-11 12:05:00')));
-        $storage->markFailed($message);
+        // What Processor does between attempts: no transaction, no save().
+        $claimed = self::claim($storage);
+        Assert::true($storage->release($claimed[0]->withAttempt(new \DateTimeImmutable('2026-06-11 12:05:00'))));
+        Assert::true($storage->markFailed(self::claim($storage)[0]));
+        $storage->markPublished($message);
 
-        Assert::same($storage->getById('m1')?->getStatus(), OutboxStatus::Failed);
+        Assert::same($storage->getById('m1')?->getStatus(), OutboxStatus::Published);
     }
 
     public function requireTransactionRejectsABatchOutsideATransaction(): void
@@ -742,7 +832,7 @@ final class SqliteIntegrationTest
         Assert::same($profiler->statements, 1);
     }
 
-    public function requireTransactionCostsOneExistenceCheckPerOutsideSave(): void
+    public function requireTransactionRejectsRecordingAnExistingIdAgainOutsideATransaction(): void
     {
         $storage = $this->createStorage(requireTransaction: true);
         $message = $this->pending(id: 'm1', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00');
@@ -752,9 +842,17 @@ final class SqliteIntegrationTest
         $profiler = new CountingProfiler();
         $this->db->setProfiler($profiler);
 
-        $storage->save($message->withStatus(OutboxStatus::Pending));
+        // save() is the application's write whether the id is new or not, so
+        // there is nothing to look up first
+        try {
+            $storage->save($message);
+            $thrown = false;
+        } catch (OutboxWriteOutsideTransactionException) {
+            $thrown = true;
+        }
 
-        Assert::same($profiler->statements, 2);
+        Assert::true($thrown);
+        Assert::same($profiler->statements, 0);
     }
 
     public function usesCustomTableName(): void
@@ -784,7 +882,7 @@ final class SqliteIntegrationTest
         $storage = $this->createStorage(now: '2026-08-20 10:00:00');
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
 
-        $storage->claim();
+        self::claim($storage);
 
         $rows = iterator_to_array($this->allRows());
         Assert::same($rows[0]['claimed_at'], '2026-08-20 10:00:00');
@@ -796,7 +894,7 @@ final class SqliteIntegrationTest
         $storage = $this->createStorage(now: '2026-08-20 10:00:00');
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
 
-        $claimed = $storage->claim();
+        $claimed = self::claim($storage);
         $storage->save($claimed[0]->withStatus(OutboxStatus::Pending));
 
         $rows = iterator_to_array($this->allRows());
@@ -808,11 +906,11 @@ final class SqliteIntegrationTest
     {
         $old = $this->createStorage(now: '2026-08-20 10:00:00');
         $old->save($this->pending(id: 'old', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
-        $old->claim();
+        self::claim($old);
 
         $fresh = $this->createStorage(now: '2026-08-20 10:30:00');
         $fresh->save($this->pending(id: 'fresh', type: 'ab.exposure', createdAt: '2026-08-20 09:30:00'));
-        $fresh->claim();
+        self::claim($fresh);
 
         $stale = $fresh->findStaleClaims(new \DateTimeImmutable('2026-08-20 10:15:00'));
 
@@ -826,7 +924,7 @@ final class SqliteIntegrationTest
         // state this API exists to end.
         $storage = $this->createStorage(now: '2026-08-20 10:00:00');
         $storage->save($this->pending(id: 'legacy', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
-        $storage->claim();
+        self::claim($storage);
         $this->db->createCommand(sql: "UPDATE outbox SET claimed_at = NULL WHERE id = 'legacy'")->execute();
 
         $stale = $storage->findStaleClaims(new \DateTimeImmutable('2026-08-20 10:15:00'));
@@ -840,7 +938,7 @@ final class SqliteIntegrationTest
         $storage = $this->createStorage(now: '2026-08-20 10:00:00');
         $storage->save($this->pending(id: 'second', type: 'ab.exposure', createdAt: '2026-08-20 09:30:00'));
         $storage->save($this->pending(id: 'first', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
-        $storage->claim();
+        self::claim($storage);
 
         $stale = $storage->findStaleClaims(new \DateTimeImmutable('2026-08-20 10:15:00'));
 
@@ -852,7 +950,7 @@ final class SqliteIntegrationTest
     {
         $storage = $this->createStorage(now: '2026-08-20 10:00:00');
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
-        $storage->claim();
+        self::claim($storage);
 
         $released = $storage->releaseStaleClaims(new \DateTimeImmutable('2026-08-20 10:15:00'));
 
@@ -864,14 +962,14 @@ final class SqliteIntegrationTest
         $rows = iterator_to_array($this->allRows());
         Assert::null($rows[0]['claimed_by']);
         Assert::null($rows[0]['claimed_at']);
-        Assert::count($storage->claim(), 1);
+        Assert::count(self::claim($storage), 1);
     }
 
     public function releaseStaleClaimsLeavesFreshClaimsAlone(): void
     {
         $storage = $this->createStorage(now: '2026-08-20 10:00:00');
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
-        $storage->claim();
+        self::claim($storage);
 
         Assert::same($storage->releaseStaleClaims(new \DateTimeImmutable('2026-08-20 09:59:00')), 0);
         Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Processing);
@@ -885,7 +983,7 @@ final class SqliteIntegrationTest
             $storage->save($this->pending(id: $id, type: 'ab.exposure', createdAt: '2026-08-20 09:0' . $index . ':00'));
         }
 
-        $storage->claim();
+        self::claim($storage);
 
         Assert::same($storage->releaseStaleClaims(new \DateTimeImmutable('2026-08-20 10:15:00'), limit: 2), 2);
         Assert::count($storage->findStaleClaims(new \DateTimeImmutable('2026-08-20 10:15:00')), 1);
@@ -898,7 +996,7 @@ final class SqliteIntegrationTest
         $storage->save($this->pending(id: 'published-first', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00', priority: 5)->withStatus(OutboxStatus::Published));
         $storage->save($this->pending(id: 'pending', type: 'ab.exposure', createdAt: '2026-06-11 12:05:00'));
 
-        $claimed = $storage->claim(limit: 1);
+        $claimed = self::claim($storage, limit: 1);
 
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['pending']);
     }
@@ -908,7 +1006,7 @@ final class SqliteIntegrationTest
         $storage = $this->createStorage();
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-06-11 12:00:00'));
 
-        $storage->claim();
+        self::claim($storage);
 
         $rows = iterator_to_array($this->allRows());
         Assert::same(preg_match('/^[0-9a-f]{16}\z/', (string) $rows[0]['claimed_by']), 1);
@@ -920,7 +1018,7 @@ final class SqliteIntegrationTest
         $profiler = new CountingProfiler();
         $this->db->setProfiler($profiler);
 
-        Assert::same($storage->claim(), []);
+        Assert::same(self::claim($storage), []);
         $this->db->setProfiler(null);
 
         Assert::same($profiler->statements, 1);
@@ -942,7 +1040,7 @@ final class SqliteIntegrationTest
     {
         $storage = $this->createStorage(now: '2026-08-20 10:00:00');
         $storage->save($this->pending(id: 'a', type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'));
-        $storage->claim();
+        self::claim($storage);
 
         $profiler = new RowChangingProfiler($this->db, afterStatements: 1, sql: "UPDATE outbox SET status = 'published' WHERE id = 'a'");
         $this->db->setProfiler($profiler);
@@ -973,8 +1071,8 @@ final class SqliteIntegrationTest
             $storage->save($this->pending(id: $id, type: 'ab.exposure', createdAt: '2026-08-20 09:0' . $index . ':00'));
         }
 
-        $first = $storage->claim(limit: 2);
-        $rest = $other->claim(limit: 10);
+        $first = self::claim($storage, limit: 2);
+        $rest = self::claim($other, limit: 10);
 
         $firstIds = array_map(static fn(OutboxMessage $m): string => $m->getId(), $first);
         $restIds = array_map(static fn(OutboxMessage $m): string => $m->getId(), $rest);
@@ -1087,7 +1185,7 @@ final class SqliteIntegrationTest
         $storage->save($this->pending(id: 'snapshot', type: 'creator.metrics_snapshot', createdAt: '2026-10-03 10:00:03', priority: 5));
         $storage->save($this->pending(id: 'bulk-new', type: 'http.exchange', createdAt: '2026-10-03 10:00:04'));
 
-        $claimed = $storage->claim(limit: 4);
+        $claimed = self::claim($storage, limit: 4);
 
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['urgent-old', 'urgent-new', 'snapshot', 'bulk-old']);
         Assert::same(array_map(static fn(OutboxMessage $m): int => $m->getPriority(), $claimed), [10, 10, 5, 0]);
@@ -1102,7 +1200,7 @@ final class SqliteIntegrationTest
         $storage->save($this->pending(id: 'bulk-3', type: 'http.exchange', createdAt: '2026-10-03 10:00:02'));
         $storage->save($this->pending(id: 'urgent', type: 'audit.entry', createdAt: '2026-10-03 10:00:09', priority: 10));
 
-        $claimed = $storage->claim(limit: 2);
+        $claimed = self::claim($storage, limit: 2);
 
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['urgent', 'bulk-1'], 'the newest message jumps the older bulk backlog');
     }
@@ -1112,7 +1210,7 @@ final class SqliteIntegrationTest
         $storage = $this->createStorage(now: '2026-10-03 10:10:00');
         $storage->save($this->pending(id: 'bulk', type: 'http.exchange', createdAt: '2026-10-03 10:00:00'));
         $storage->save($this->pending(id: 'urgent', type: 'audit.entry', createdAt: '2026-10-03 10:00:05', priority: 10));
-        $storage->claim();
+        self::claim($storage);
 
         $stale = $storage->findStaleClaims(new \DateTimeImmutable('2026-10-03 11:00:00'));
 
@@ -1174,6 +1272,18 @@ final class SqliteIntegrationTest
         Assert::notNull($row);
         Assert::notNull($row['claimed_by']);
         Assert::same($row['claimed_at'], '2026-06-11 12:05:00');
+    }
+
+    /**
+     * Claims whatever is `Pending`, backoff or not.
+     *
+     * @param list<string> $types
+     *
+     * @return list<OutboxMessage>
+     */
+    private static function claim(DbOutboxStorage $storage, array $types = [], int $limit = 1000): array
+    {
+        return $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, $types, $limit);
     }
 
     private function createStorage(

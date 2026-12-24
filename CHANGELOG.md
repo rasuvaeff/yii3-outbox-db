@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.0.0 — 2026-12-24
+
+See UPGRADE.md.
+
+- **Breaking:** the core is now `rasuvaeff/outbox` ^0.1 (namespace `Rasuvaeff\Outbox`) instead of `rasuvaeff/yii3-outbox`. This package keeps its name, namespace, table and migrations.
+- **Breaking:** `DbOutboxStorage` implements `StorageInterface` and `ManageableStorageInterface` of the new core. `claim()` is removed, use `claimReady()`. A worker returns a message with the new `release()`, not with `save()`.
+- **Breaking:** `markFailed()` returns `bool`. `release()` and `markFailed()` are refused, and return `false`, once the claim is gone: every claimed message carries the token `claimReady()` wrote into `claimed_by`, and both put it into their `WHERE`.
+- **Breaking:** `markPublished()`, `markFailed()` and `release()` only update an existing row. Before, `markPublished()` and `markFailed()` were upserts.
+- Fixed: a worker that lost its claim to `releaseStaleClaims()` could return a message another worker had published to `Pending`, or mark it `Failed`; with `deletePublished: true` the deleted row was created again (rasuvaeff/yii3-outbox#52).
+- Fixed: a row deleted while a worker was delivering it came back with its old payload when the delivery failed (rasuvaeff/yii3-outbox#52).
+- Added: `deleteByAggregate(aggregateIds, types = [])` deletes everything the outbox holds about the given aggregates in one statement.
+- **Breaking:** the console commands take `ManageableStorageInterface` instead of `StorageInterface` and no longer check the class at run time. `config/di.php` binds `StorageInterface`, `ManageableStorageInterface` and `DbOutboxStorage` to one object.
+- **Breaking:** with `requireTransaction: true`, `save()` of an id that already exists also needs an open transaction. The existence query is gone; a worker no longer calls `save()`.
+- The Integration suite runs every scenario of `rasuvaeff/outbox-testing` on SQLite, MySQL, MariaDB and PostgreSQL. Mutation gate raised from 93 to 97 (measured 98.6%).
+
 ## 2.7.0 — 2026-12-23
 
 - Fixed: a payload over 65,535 bytes failed on MySQL and was **silently cut** on MariaDB, strict mode included: `save()` stored the length modulo 65,536. The new migration `M261223000000WidenOutboxPayload` widens `payload` to `LONGTEXT` on both; it skips a column already widened by hand and does nothing on PostgreSQL and SQLite. It rebuilds the table — see UPGRADE.md (#37).

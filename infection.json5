@@ -8,8 +8,8 @@
         "summary": "build/infection-summary.log"
     },
     "testFramework": "testo",
-    // Overall MSI (--with-uncovered) is about 99% (Not Covered: 0). Two survivors
-    // remain, both genuine equivalents, so minMsi is not lowered for them:
+    // Overall MSI (--with-uncovered) is about 98.6% (Not Covered: 0). Four survivors
+    // remain, all genuine equivalents:
     //  - OutboxRowMapper::extractInt Throw_ (the "missing" branch): the guarded
     //    throw and the unguarded fallback throw at the end of the method build the
     //    exact same message (`Missing or invalid column "%s" in outbox row`), so
@@ -18,9 +18,11 @@
     //  - Console\Age::parse CastInt (`(int) $matches['count']` -> the string):
     //    the regex admits digits only, and `'15' * 60` is the same int under
     //    strict_types, so no input can tell the two apart.
-    // The three DbOutboxStorage::save() mutants (LogicalNot x2, LogicalAndAllSubExprNegation)
-    // are reported Timed Out, which Infection counts as killed.
-    "minMsi": 93,
+    //  - DbOutboxStorage::releaseStaleClaims and ::delete DecrementInteger
+    //    (`max(0, $rows)` -> `max(-1, $rows)`): a driver never reports a negative
+    //    row count, so the clamp exists for the `int<0, max>` return type only.
+    // Measured 2026-12-24 after the move to rasuvaeff/outbox: 289 of 293 killed.
+    "minMsi": 97,
     "mutators": {
         "@default": true,
         // Constructor/method parameter declarations with a default value

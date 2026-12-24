@@ -9,7 +9,7 @@
 [English version](README.md)
 
 Хранилище сообщений outbox на базе БД для пакета
-[`rasuvaeff/yii3-outbox`](https://github.com/rasuvaeff/yii3-outbox). Надёжно
+[`rasuvaeff/outbox`](https://github.com/rasuvaeff/outbox). Надёжно
 персистит outbox-сообщения в таблице `yiisoft/db`, чтобы воркер мог
 асинхронно публиковать или экспортировать их — переживая перезапуски процесса и
 сбои на стороне получателя.
@@ -19,7 +19,7 @@
 ## Требования
 
 - PHP 8.3+
-- `rasuvaeff/yii3-outbox` ^1.7
+- `rasuvaeff/outbox` ^0.1
 - `yiisoft/db` ^2.0, `yiisoft/db-migration` ^2.1 (только с 2.1.0
   `setSourceNamespaces()` вообще находит vendor-миграцию)
 - `symfony/console` ^6.4 || ^7.0 — для трёх служебных команд
@@ -90,7 +90,7 @@ PostgreSQL — там имена индексов уникальны в пред
 #### Приоритет сообщений
 
 Все выборки и claim упорядочены `priority DESC, created_at ASC`
-(`rasuvaeff/yii3-outbox` 1.8: `Outbox::record(..., priority: 10)`). Равные
+(`Outbox::record(..., priority: 10)`). Равные
 приоритеты сохраняют порядок по времени, так что установка без приоритетов
 изменений не видит. `idx_<table>_priority` объявлен с `priority DESC` — claim
 идёт по pending-строкам сразу в нужном порядке и останавливается на лимите: на
@@ -138,7 +138,7 @@ MariaDB обрезает молча, потому что `save()` — это ups
 ### Запись и обработка
 
 ```php
-use Rasuvaeff\Yii3Outbox\Outbox;
+use Rasuvaeff\Outbox\Outbox;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 
 $storage = new DbOutboxStorage(db: $connection);          // ConnectionInterface
@@ -148,37 +148,46 @@ $outbox = new Outbox(storage: $storage, clock: $clock);
 $outbox->record(type: 'ab.exposure', payload: '{"experiment":"checkout"}');
 
 // worker — атомарно захватить пачку типов одного потребителя и обработать
-$claimed = $storage->claim(types: ['ab.exposure', 'ab.conversion'], limit: 1000);
+$claimed = $storage->claimReady(
+    readyThreshold: $policy->readyThreshold($clock->now()),   // RetryPolicy из ядра
+    maxAttempts: $policy->getMaxAttempts(),
+    types: ['ab.exposure', 'ab.conversion'],
+    limit: 1000,
+);
 ```
 
 ### API хранилища
 
 | Метод | Назначение |
 |---|---|
-| `save(OutboxMessage)` | upsert по `id` (первичная запись или пересохранение при retry) |
-| `saveBatch(list<OutboxMessage>)` | один multi-row `INSERT` (`BatchSavingStorageInterface`); это вызывает `Outbox::recordMany()`. Только новые строки — дубль id отвергает база |
-| `claim(array $types = [], int $limit = 1000)` | **то, что вызывает воркер.** Атомарно переводит до `limit` строк из `Pending` в `Processing` и возвращает их, сортировка `priority` DESC, затем `created_at` ASC |
-| `claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000)` | тот же захват без строк, ещё ждущих окончания backoff. Именно это вызывает `Processor` |
-| `findPending(array $types = [], int $limit = 1000)` | read-only список строк в статусе `Pending`, с необязательным фильтром по типу, сортировка `priority` DESC, затем `created_at` ASC |
-| `markPublished(OutboxMessage)` | пересохранить со статусом `Published` — или удалить строку при `deletePublished: true` |
-| `markPublishedBatch(list<OutboxMessage>)` | то же для целого батча одним statement'ом (`BatchAcknowledgingStorageInterface`); это вызывает `yii3-outbox-clickhouse` |
-| `markFailed(OutboxMessage)` | пересохранить со статусом `Failed` |
+| `save(OutboxMessage)` | запись приложения: upsert по `id`. Заменяет строку вместе с её захватом |
+| `saveBatch(list<OutboxMessage>)` | один multi-row `INSERT`; это вызывает `Outbox::recordMany()`. Только новые строки — дубль id отвергает база |
+| `claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000)` | **то, что вызывает воркер.** Атомарно переводит до `limit` готовых строк из `Pending` в `Processing` и возвращает их с токеном захвата, сортировка `priority` DESC, затем `created_at` ASC |
+| `findPending(array $types = [], int $limit = 1000)` | read-only список строк в статусе `Pending`, с необязательным фильтром по типу, тот же порядок |
+| `release(OutboxMessage): bool` | воркер возвращает захваченное сообщение в `Pending` с его попытками. Один `UPDATE` с условием; `false`, если захват потерян |
+| `markFailed(OutboxMessage): bool` | один `UPDATE` с условием в `Failed`; `false`, если захват потерян или строка уже `Published` или `Failed` |
+| `markPublished(OutboxMessage)` | `UPDATE` в `Published` — или `DELETE` при `deletePublished: true`. Захват не проверяется |
+| `markPublishedBatch(list<OutboxMessage>)` | то же для целого батча одним statement'ом; это вызывает `yii3-outbox-clickhouse` |
 | `getById(string $id)` | одно сообщение или `null` |
-| `findFailed(array $types = [], int $limit = 1000)` | строки `Failed`, `priority` DESC, затем `created_at` ASC (`RequeueableStorageInterface`) |
+| `findFailed(array $types = [], int $limit = 1000)` | строки `Failed`, `priority` DESC, затем `created_at` ASC |
 | `requeue(OutboxMessage)` | один `UPDATE ... WHERE id = ? AND status = 'failed'`: обратно в `Pending`, попытки и claim сброшены. `false`, если строка уже не `Failed` |
-| `stats()` | один запрос `GROUP BY status` → `OutboxStats` (`StatsAwareStorageInterface`) |
+| `stats()` | один запрос `GROUP BY status` → `OutboxStats` |
 | `deleteByStatus(OutboxStatus, ?DateTimeImmutable $olderThan = null)` | очистка (например, удалить всё со статусом `Published`), опционально только строки, созданные до `$olderThan`; не нужна при `deletePublished: true` |
+| `deleteByAggregate(list<string> $aggregateIds, list<string> $types = [])` | один `DELETE` всего, что outbox хранит о данных агрегатах, в любом статусе |
 | `findStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000)` | строки, всё ещё `Processing`, чей claim старше порога |
 | `releaseStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000)` | возвращает такие строки в `Pending`; отдаёт количество |
 
+`DbOutboxStorage` реализует оба интерфейса ядра: `StorageInterface` (первые
+девять методов, для приложения и воркера) и `ManageableStorageInterface`
+(остальные, для оператора).
+
 #### Backoff больше не доходит до PHP
 
-`DbOutboxStorage` реализует `Rasuvaeff\Yii3Outbox\RetryAwareStorageInterface`,
-поэтому `Processor` захватывает через `claimReady()`, и сообщение, у которого не
-истекла задержка повтора, из таблицы вообще не забирается. Раньше захватывались
-любые `Pending`-строки, а ядро тут же писало неготовые обратно — две записи на
-каждое отложенное сообщение за итерацию, и каждое занимало слот в `batchSize`,
-который мог достаться готовому.
+`Processor` захватывает через `claimReady()`, поэтому сообщение, у которого не
+истекла задержка повтора, из таблицы вообще не забирается. Иначе оно было бы
+захвачено, отброшено в PHP и тут же записано обратно: две записи на каждое
+отложенное сообщение за итерацию и слот в `batchSize`, который мог достаться
+готовому.
 
 Дополнительное условие — одно:
 
@@ -207,21 +216,49 @@ AND (attempts >= :maxAttempts
 - Сообщение с исчерпанными попытками помечается `Failed` на величину до
   `delaySeconds` позже: оно ждёт батча, в который попадёт.
 
-#### `claim()` против `findPending()`
+#### `claimReady()` против `findPending()`
 
-`claim()` — примитив, который обязан использовать воркер, и именно его вызывает
-`Processor`. Он работает внутри транзакции: выбирает id ожидающих строк,
-проставляет им `Processing` и случайный токен `claimed_by`, затем перечитывает
-ровно те строки, что несут этот токен. Два воркера, опрашивающие таблицу
-одновременно, никогда не получат одно и то же сообщение.
+`claimReady()` — примитив, который обязан использовать воркер, и именно его
+вызывает `Processor`. Он работает внутри транзакции: выбирает id готовых
+ожидающих строк, проставляет им `Processing` и случайный токен `claimed_by`,
+затем перечитывает ровно те строки, что несут этот токен. Два воркера,
+опрашивающие таблицу одновременно, никогда не получат одно и то же сообщение.
 
 `findPending()` — обычное чтение. Ничего не блокируется и не помечается, поэтому
 два воркера получат одни и те же строки и опубликуют сообщение дважды.
 Используйте его для дашбордов, админок и диагностики — но не как выборку воркера.
 
-Каждое захваченное сообщение обязано дойти до терминального состояния:
-`markPublished()`, `markFailed()` или `save($message->withStatus(OutboxStatus::Pending))`
-для освобождения.
+Каждое захваченное сообщение обязано получить исход: `markPublished()`,
+`markFailed()` или `release()`, чтобы вернуть его в очередь.
+
+#### Исход воркера не создаёт строк и не перезаписывает чужой результат
+
+`save()` — запись приложения. Всё, что пишет воркер, — это `UPDATE` (или
+`DELETE`) с `WHERE`, поэтому две прежние ошибки больше невозможны:
+
+| Ситуация | До 3.0 | Сейчас |
+|---|---|---|
+| `releaseStaleClaims()` забрал захват у медленного воркера, другой воркер опубликовал сообщение, после чего медленный сообщает о повторе или об ошибке | строка возвращалась в `Pending` или становилась `Failed`; при `deletePublished: true` создавалась заново | `release()` и `markFailed()` возвращают `false`: токен захвата в их `WHERE` уже не совпадает |
+| приложение удалило строку, пока воркер её доставлял, и доставка не удалась | строка записывалась обратно с прежним payload | под `WHERE` ничего не подходит; строка остаётся удалённой |
+
+Токен — то, что `claimReady()` записал в `claimed_by`; его несёт каждое
+захваченное `OutboxMessage` (`getClaimToken()`). `markPublished()` его
+намеренно не проверяет — см. [ниже](#подтверждение-батча-и-судьба-отправленного).
+`Processor` пишет отклонённый исход в лог как предупреждение и идёт дальше.
+
+#### Удаление того, что outbox хранит о субъекте
+
+```php
+$db->transaction(static function () use ($users, $storage, $userId): void {
+    $users->forget($userId);
+    $storage->deleteByAggregate([$userId]);                     // любой статус
+    // или только часть типов: deleteByAggregate([$userId], ['user.exported'])
+});
+```
+
+Сообщение, которое воркер доставляет в этот момент, ещё может дойти до
+потребителя. Вернуться в таблицу оно не может: исход воркера — это `UPDATE`,
+который не находит строки.
 
 **Несколько воркеров на MySQL или PostgreSQL: `skipLocked: true`.** Схема с
 токеном корректна при любом числе воркеров, но их claim'ы сериализуются на
@@ -240,7 +277,7 @@ new DbOutboxStorage(db: $connection, skipLocked: true);
 `NotSupportedException` в момент запроса — в тестовом окружении на SQLite
 флаг держите выключенным.
 
-**Изоляция на MySQL и MariaDB.** `claim()`, `claimReady()` и
+**Изоляция на MySQL и MariaDB.** `claimReady()` и
 `releaseStaleClaims()` выбирают id и затем обновляют их под guard'ом
 (`status = 'pending'`, предикат зависания), который перепроверяет каждую
 строку, поэтому на MySQL-драйвере их транзакция идёт в `READ COMMITTED`
@@ -254,9 +291,9 @@ new DbOutboxStorage(db: $connection, skipLocked: true);
 
 #### Восстановление зависших claim'ов
 
-Воркер, убитый между `claim()` и финализирующей записью — SIGKILL под
+Воркер, убитый между `claimReady()` и записью исхода — SIGKILL под
 supervisor или k8s, OOM, таймаут демона, — оставляет свои строки в
-`Processing`, и никакая логика повторов их сама не вернёт. `claim()` проставляет
+`Processing`, и никакая логика повторов их сама не вернёт. `claimReady()` проставляет
 `claimed_at`, поэтому брошенный claim отличим от свежего:
 
 ```php
@@ -272,7 +309,8 @@ $released = $storage->releaseStaleClaims($threshold);
 Запускайте освобождение из cron или хука supervisor'а с порогом, заведомо
 большим самой долгой пачки: освободить claim, который ещё держит живой воркер,
 значит доставить сообщение дважды — контракт at-least-once это допускает, но
-радости мало. Строка в `Processing` без отметки времени считается зависшей —
+радости мало. `release()` и `markFailed()` такого воркера после этого
+отклоняются, а его `markPublished()` всё равно проходит. Строка в `Processing` без отметки времени считается зависшей —
 и та, что осталась от версии старее колонки, и та, что записана через `save()`,
 который всегда чистит `claimed_by` вместе с `claimed_at`. Ни одна из них не
 удерживается живым claim'ом — ровно об этом и говорит пустой `claimed_by`.
@@ -292,8 +330,8 @@ $stats->oldestPendingAgeSeconds($clock->now());   // насколько отст
 Три служебные команды — `Console\PurgeOutboxCommand`,
 `Console\ReleaseStaleOutboxClaimsCommand`, `Console\RequeueFailedOutboxCommand`
 — зарегистрированы для `yiisoft/yii-console` (работают в любом приложении на
-Symfony Console; контейнеру нужен `StorageInterface`, забинденный на
-`DbOutboxStorage`, — это делает `config/di.php`):
+Symfony Console; они принимают `ManageableStorageInterface`, который
+`config/di.php` биндит на `DbOutboxStorage`):
 
 ```bash
 ./yii outbox:release-stale --claimed-before=15m        # тот самый cron; по умолчанию 15m, --limit=1000
@@ -317,26 +355,24 @@ new DbOutboxStorage(db: $connection, requireTransaction: true);
 // или params: 'require_transaction' => true
 ```
 
-`save()`, который создал бы новую строку — то, что делает `record()`, — тогда
-бросает `Exception\OutboxWriteOutsideTransactionException`, если на соединении
-не открыта транзакция; `saveBatch()` (за `recordMany()`) — так же. Воркер,
-обновляющий существующую строку между попытками, не затронут: страховка
-проверяет, существует ли строка, — это и есть тот один лишний запрос, который
-стоит режим.
+`save()` и `saveBatch()` — то, что вызывают `record()` и `recordMany()`, — тогда
+бросают `Exception\OutboxWriteOutsideTransactionException`, если на соединении
+не открыта транзакция. Воркера это не касается: он не вызывает ни тот, ни
+другой, его исходы идут через `release()`, `markFailed()` и `markPublished()`.
+Повторная запись уже существующего id — тоже запись приложения, поэтому
+транзакция нужна и ей.
 
 Фильтр `$types` позволяет нескольким потребителям — универсальному `Processor`
 и специализированному экспортёру — совместно использовать один outbox.
-Поскольку `claim()` отдаёт каждое сообщение ровно одному вызывающему, их наборы
+Поскольку `claimReady()` отдаёт каждое сообщение ровно одному вызывающему, их наборы
 типов не должны пересекаться: сообщение, подходящее обоим, дойдёт только до
 того воркера, который захватил его первым.
 
 #### Подтверждение батча и судьба отправленного
 
-`markPublished()` — один upsert на сообщение. Потребитель, доставляющий батч
-целиком — `yii3-outbox-clickhouse` пишет один bulk insert на группу, — раньше
-подтверждал группу из тысячи сообщений тысячей statements в OLTP-базе.
-`DbOutboxStorage` реализует `BatchAcknowledgingStorageInterface` из ядра, и
-такой потребитель подтверждает всю группу через `markPublishedBatch()`: один
+`markPublished()` — один statement на сообщение. Потребитель, доставляющий батч
+целиком — `yii3-outbox-clickhouse` пишет один bulk insert на группу, —
+подтверждает всю группу через `markPublishedBatch()`: один
 `UPDATE … WHERE id IN (…)` на каждый различный штамп попытки, то есть для
 группы, подтверждаемой вместе, — один statement. Каждая строка оказывается
 ровно в том виде, в каком её оставил бы `markPublished()`.
@@ -362,9 +398,9 @@ new DbOutboxStorage(db: $connection, deletePublished: true);
 зависших claim'ов возвращает её в `Pending`, она доставляется повторно и
 дедуплицируется ниже по потоку.
 
-Guard `status = 'processing'` в подтверждении намеренно отсутствует. Оно
-выполняется после успешной доставки, а строка неизменяема кроме статуса,
-поэтому подтвердить её правильно в любом состоянии: строку, которую cron
+Guard `status = 'processing'` и проверка токена захвата в подтверждении
+намеренно отсутствуют. Оно выполняется после успешной доставки, поэтому
+подтвердить строку правильно в любом состоянии: строку, которую cron
 освободил и второй воркер заново захватил, батч первого воркера подтверждает
 всё равно, а подтверждению второго воркера остаётся ничего не делать. Guard
 лишь оставил бы освобождённую строку на месте — гарантированная вторая
@@ -372,9 +408,10 @@ Guard `status = 'processing'` в подтверждении намеренно �
 
 ### Yii3 DI
 
-config-plugin биндит `StorageInterface` на `DbOutboxStorage` из `config/di.php`.
-Ядро `yii3-outbox` ничего не биндит, поэтому этот backend (или само приложение)
-является единственным источником `StorageInterface`. Имя таблицы задаётся в params:
+config-plugin биндит `StorageInterface` и `ManageableStorageInterface` на один
+`DbOutboxStorage` из `config/di.php`. Ядро `rasuvaeff/outbox` конфигурации не
+несёт, поэтому этот backend (или само приложение) — их единственный источник.
+Имя таблицы задаётся в params:
 
 ```php
 // config/common/params.php
@@ -413,8 +450,10 @@ make test-coverage
 make mutation
 ```
 
-Ядро `yii3-outbox` подключается через path repository, пока не опубликовано —
-см. [AGENTS.md](AGENTS.md) про запуск Docker с монтированием корня монорепо.
+Набор Integration прогоняет каждый сценарий
+[`rasuvaeff/outbox-testing`](https://github.com/rasuvaeff/outbox-testing)
+на таблице, созданной миграциями: на SQLite и — в job `database-integration` —
+на MySQL, MariaDB и PostgreSQL. Локальный запуск описан в [AGENTS.md](AGENTS.md).
 
 ## Лицензия
 

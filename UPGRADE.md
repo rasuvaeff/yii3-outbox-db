@@ -1,5 +1,46 @@
 # Upgrade guide
 
+## 2.7 → 3.0
+
+No migration: the table is unchanged. Old and new workers can share it during a
+rollout; the old ones simply write without the claim check.
+
+### Replace the core package
+
+```bash
+composer remove rasuvaeff/yii3-outbox
+composer require rasuvaeff/outbox:^0.1 rasuvaeff/yii3-outbox-db:^3.0
+```
+
+The two cores cannot be installed together. Rename the namespace
+`Rasuvaeff\Yii3Outbox\` to `Rasuvaeff\Outbox\` in your code; class names are the
+same. `rasuvaeff/outbox` has its own UPGRADE.md for the core API.
+
+### Calls that changed
+
+| Before | Now |
+|---|---|
+| `$storage->claim($types, $limit)` | `$storage->claimReady($policy->readyThreshold($now), $policy->getMaxAttempts(), $types, $limit)` |
+| `$storage->save($claimed->withStatus(OutboxStatus::Pending))` to give a message back | `$storage->release($claimed)` |
+| `$storage->markFailed($message)` returned nothing | returns `bool`; `false` means the claim is gone or the row is already `Published` or `Failed` |
+| `$storage instanceof DbOutboxStorage` before `deleteByStatus()`, `findStaleClaims()`, `releaseStaleClaims()` | type-hint `ManageableStorageInterface` |
+| `RequeueableStorageInterface`, `StatsAwareStorageInterface` | `ManageableStorageInterface` |
+| `DELETE FROM outbox WHERE aggregate_id = …` by hand | `$storage->deleteByAggregate([$aggregateId])` |
+
+Keep the claimed `OutboxMessage` object and pass it, or a `with*()` copy of it,
+to `release()` and `markFailed()`: it carries the claim token. A message built
+anew or read with `getById()` has none, and is then checked by status only.
+
+### Behaviour to review
+
+- `markPublished()` and `markFailed()` no longer create a missing row. Code that
+  relied on them to insert must call `save()` first.
+- `require_transaction: true`: recording an id that already exists outside a
+  transaction now throws too.
+- An application that binds its own `StorageInterface` (a decorator, a test
+  double) must bind `ManageableStorageInterface` as well if the console commands
+  or its own maintenance code should go through it.
+
 ## 2.6 → 2.7
 
 ### MySQL and MariaDB: widen `payload`

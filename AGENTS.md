@@ -4,15 +4,16 @@ Guidance for AI agents working on this package. Read before changing code.
 
 ## What this is
 
-Database-backed storage for `rasuvaeff/yii3-outbox`: a `StorageInterface`
-implementation over `yiisoft/db`, plus the migration for the `outbox` table.
-Namespace: `Rasuvaeff\Yii3OutboxDb`.
+Database-backed storage for `rasuvaeff/outbox`: a `StorageInterface` and
+`ManageableStorageInterface` implementation over `yiisoft/db`, plus the
+migrations for the `outbox` table. Namespace: `Rasuvaeff\Yii3OutboxDb`.
 
 Public API:
-- `DbOutboxStorage implements StorageInterface` — `save` (upsert by id),
-  `claim`, `findPending(array $types = [], int $limit = 1000)`,
-  `markPublished`, `markFailed`, `getById`, `deleteByStatus`,
-  `findStaleClaims`, `releaseStaleClaims`.
+- `DbOutboxStorage implements ManageableStorageInterface` — `save` (upsert by
+  id), `saveBatch`, `claimReady`, `findPending`, `release`, `markPublished`,
+  `markPublishedBatch`, `markFailed`, `getById`, and the operator's side:
+  `stats`, `findFailed`, `requeue`, `findStaleClaims`, `releaseStaleClaims`,
+  `deleteByStatus`, `deleteByAggregate`.
 - `OutboxRowMapper` (`@internal`) — DB row → `OutboxMessage`, with validation.
 - `Exception\InvalidOutboxRowException` — thrown on corrupt rows.
 - `Migration\M260611000000CreateOutboxTable` — the `outbox` table.
@@ -22,19 +23,27 @@ Public API:
 - `Migration\M261223000000WidenOutboxPayload` — `payload` to `LONGTEXT`, MySQL
   driver only.
 
-The core contracts (`Outbox`, `OutboxMessage`, `StorageInterface`, `RetryPolicy`,
-`Processor`) live in `rasuvaeff/yii3-outbox`.
+The core contracts (`Outbox`, `OutboxMessage`, `StorageInterface`,
+`ManageableStorageInterface`, `RetryPolicy`, `Processor`) live in
+`rasuvaeff/outbox`.
 
 ## Golden rules
 
 1. **Verification is mandatory.** Never claim "done" without a fresh green
    `composer build`. "Should work" does not count.
 2. **No suppressions.** No `@psalm-suppress`, no baseline. Fix the root cause.
-3. **`OutboxMessage::getId()` is the durable identity.** `save` upserts by it;
+3. **A worker's write never inserts and never overrides.** `release()`,
+   `markFailed()`, `markPublished()` and `markPublishedBatch()` are an `UPDATE`
+   or a `DELETE` with a `WHERE`; `release()` and `markFailed()` carry the claim
+   token in it. Routing any of them through `save()` or an upsert brings back
+   rows the application deleted and lets a late worker undo a published
+   message. `tests/Integration/StorageContractTest.php` (the scenarios of
+   `rasuvaeff/outbox-testing`) is what fails when this breaks.
+4. **`OutboxMessage::getId()` is the durable identity.** `save` upserts by it;
    the id is the at-least-once dedup anchor downstream consumers (e.g.
    `yii3-outbox-clickhouse`) carry into their sink. Never regenerate or mutate it
    on persistence.
-4. **Preserve the public contract.** Update README + tests with any API change.
+5. **Preserve the public contract.** Update README + tests with any API change.
 
 ## Commands
 
@@ -67,7 +76,7 @@ make release-check
 ## Invariants & gotchas
 
 - **Order is `priority DESC, created_at ASC` everywhere a list leaves the
-  storage** (2.6): `findByStatus()`, `claimWhere()`, the `claimed_by` re-fetch
+  storage** (2.6): `findByStatus()`, `claimReady()`, the `claimed_by` re-fetch
   and `staleQuery()`. The re-fetch matters — it sets the order of the batch a
   worker receives. `idx_<table>_priority` is declared `[[priority]] DESC`
   (`Quoter::quoteColumnName()` would quote `'priority DESC'` as one
@@ -107,11 +116,17 @@ make release-check
   fails the second.
 - Identifier patterns are anchored with `\z`, not `$`: PCRE's `$` also matches
   before a trailing newline.
-- `save` upserts by `id` (insert or update) — used both for the initial record
-  and for retry re-saves with incremented attempts.
-- `markPublished`/`markFailed` re-save the message with the new status, so the
-  attempt count and `last_attempt_at` carried by the passed message are
-  persisted (mirrors `InMemoryStorage`).
+- `save` upserts by `id` (insert or replace). It is the application's write
+  only: `Outbox::record()` and a deliberate re-record under a stable id.
+- Every outcome writes the attempt count and `last_attempt_at` carried by the
+  passed message (`outcomeColumns()`), and clears `claimed_by`/`claimed_at`.
+- **The fences rest on the row count of an `UPDATE`.** `settle()` returns
+  `execute() > 0`. MySQL counts changed rows rather than matched ones, which is
+  safe here only because every outcome changes `status`; an outcome that could
+  leave a matched row byte-identical would read as a lost claim there.
+- **The id belongs in every outcome's `WHERE`.** A condition on the token or
+  the status alone settles the whole batch with the first outcome; the scenario
+  "an outcome touches only its own message" pins it.
 - `findPending` returns `Pending` rows ordered by `created_at` ASC (FIFO),
   filtered by `$types` when non-empty; `RetryPolicy` (in core) decides which are
   ready for retry.
@@ -157,18 +172,22 @@ make release-check
   --suite=Integration` in a PHP image that has `pdo_mysql`/`pdo_pgsql` — the
   plain `composer:2` image has neither (`config.platform` pins both
   extensions so `composer update` resolves `yiisoft/db-mysql`/`-pgsql` there).
-- **`requireTransaction` guards inserts, not writes.** `Processor` saves
-  existing rows back as `Pending` outside any transaction — that is its normal
-  retry path — so the guard has to tell a `record()` from a re-save, and it
-  does so with an `EXISTS` query. Guarding every `save()` would break every
-  worker; guarding by "attempts === 0" would break the abort release, which
-  re-saves never-attempted rows.
-- **Console commands take `StorageInterface`, not `DbOutboxStorage`.** The
-  concrete class needs a table name the container cannot autowire, and the app
-  may decorate the interface. `outbox:purge`/`outbox:release-stale` check
-  `instanceof DbOutboxStorage` at execution and exit `INVALID` otherwise;
-  `outbox:requeue` only needs `RequeueableStorageInterface`.
-- **`claim()` stamps `claimed_at`, and `save()` clears it along with
+- **`requireTransaction` guards `save()` and `saveBatch()`, nothing else.** A
+  worker calls neither — its outcomes are `release()`, `markFailed()` and
+  `markPublished()` — so there is no re-save to tell from a `record()` and no
+  `EXISTS` query. Do not add the guard to an outcome: workers run outside any
+  transaction.
+- **Console commands take `ManageableStorageInterface`.** `config/di.php` binds
+  it and `StorageInterface` to the one `DbOutboxStorage`, so what a worker
+  claims is what the commands requeue, release and purge. An application that
+  decorates `StorageInterface` leaves the commands on the undecorated storage
+  unless it rebinds `ManageableStorageInterface` too.
+- **The contract suite needs the storage on the scenario's clock.**
+  `StorageContractTest` builds a fresh migrated SQLite database per scenario;
+  `CrossDatabaseMigrationTest::storageMeetsTheContractOnTheConfiguredDatabase`
+  empties the table in the factory instead. A scenario count change in
+  `rasuvaeff/outbox-testing` changes the number that test asserts.
+- **`claimReady()` stamps `claimed_at`, and `save()` clears it along with
   `claimed_by`.** Without the timestamp a claim abandoned by a killed worker is
   indistinguishable from a live one, and `findStaleClaims()`/
   `releaseStaleClaims()` have nothing to filter on. A NULL `claimed_at` on a
@@ -187,7 +206,7 @@ make release-check
   serialises the interleaving away — so the mutants survive honestly rather than
   being killed by a test that proves nothing.
 - **Select-then-update transactions run `READ COMMITTED` on the MySQL driver**
-  (`selectThenUpdateIsolation()`: `claimWhere()`, `releaseStaleClaims()`).
+  (`selectThenUpdateIsolation()`: `claimReady()`, `releaseStaleClaims()`).
   Under REPEATABLE READ, MariaDB 11.6.2+ (`innodb_snapshot_isolation=ON` by
   default) fails the guarded `UPDATE` with error 1020 when a selected row
   changed after the snapshot (#40). Do not drop the level or pass it to SQLite

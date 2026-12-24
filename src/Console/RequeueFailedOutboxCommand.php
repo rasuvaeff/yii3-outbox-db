@@ -4,8 +4,7 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3OutboxDb\Console;
 
-use Rasuvaeff\Yii3Outbox\RequeueableStorageInterface;
-use Rasuvaeff\Yii3Outbox\StorageInterface;
+use Rasuvaeff\Outbox\ManageableStorageInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -14,7 +13,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 /**
  * Puts `Failed` messages back in line once their cause is fixed, through
- * {@see RequeueableStorageInterface} — every `Failed` row of the given types
+ * {@see ManageableStorageInterface::requeue()} — every `Failed` row of the given types
  * (all types by default), up to `--limit`, becomes `Pending` with its
  * attempts reset.
  *
@@ -23,7 +22,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 #[AsCommand(name: 'outbox:requeue', description: 'Move Failed outbox messages back to Pending with their attempts reset')]
 final class RequeueFailedOutboxCommand extends Command
 {
-    public function __construct(private readonly StorageInterface $storage)
+    public function __construct(private readonly ManageableStorageInterface $storage)
     {
         parent::__construct();
     }
@@ -39,12 +38,6 @@ final class RequeueFailedOutboxCommand extends Command
     #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        if (!$this->storage instanceof RequeueableStorageInterface) {
-            $output->writeln(sprintf('<error>outbox:requeue needs a %s, got %s</error>', RequeueableStorageInterface::class, $this->storage::class));
-
-            return Command::INVALID;
-        }
-
         $limit = Limit::parse($input->getOption('limit'));
 
         if ($limit === null) {
