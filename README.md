@@ -8,7 +8,7 @@
 [![License](https://poser.pugx.org/rasuvaeff/yii3-outbox-db/license)](https://packagist.org/packages/rasuvaeff/yii3-outbox-db)
 [Русская версия](README.ru.md)
 
-Database-backed storage for [`rasuvaeff/yii3-outbox`](https://github.com/rasuvaeff/yii3-outbox).
+Database-backed storage for [`rasuvaeff/outbox`](https://github.com/rasuvaeff/outbox).
 Durably persists outbox messages in a `yiisoft/db` table so a worker can publish
 or export them asynchronously — surviving process restarts and downstream outages.
 
@@ -17,7 +17,7 @@ or export them asynchronously — surviving process restarts and downstream outa
 ## Requirements
 
 - PHP 8.3+
-- `rasuvaeff/yii3-outbox` ^1.7
+- `rasuvaeff/outbox` ^0.1
 - `yiisoft/db` ^2.0, `yiisoft/db-migration` ^2.1 (2.1.0 is where
   `setSourceNamespaces()` finds a vendor migration at all)
 - `symfony/console` ^6.4 || ^7.0 — for the three housekeeping commands
@@ -88,7 +88,7 @@ could cut stored messages.
 #### Message priority
 
 Every listing and claim is ordered `priority DESC, created_at ASC`
-(`rasuvaeff/yii3-outbox` 1.8: `Outbox::record(..., priority: 10)`). Equal
+(`Outbox::record(..., priority: 10)`). Equal
 priorities keep the time order, so an installation that never sets one sees no
 change. `idx_<table>_priority` is declared with `priority DESC`, which lets the
 claim walk pending rows already in claim order and stop at its limit: on
@@ -135,7 +135,7 @@ reference, not a blob; `max_allowed_packet` limits it as well.
 ### Recording and processing
 
 ```php
-use Rasuvaeff\Yii3Outbox\Outbox;
+use Rasuvaeff\Outbox\Outbox;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 
 $storage = new DbOutboxStorage(db: $connection);          // ConnectionInterface
@@ -145,37 +145,45 @@ $outbox = new Outbox(storage: $storage, clock: $clock);
 $outbox->record(type: 'ab.exposure', payload: '{"experiment":"checkout"}');
 
 // worker — atomically claim a batch of one consumer's types and process them
-$claimed = $storage->claim(types: ['ab.exposure', 'ab.conversion'], limit: 1000);
+$claimed = $storage->claimReady(
+    readyThreshold: $policy->readyThreshold($clock->now()),   // RetryPolicy from the core
+    maxAttempts: $policy->getMaxAttempts(),
+    types: ['ab.exposure', 'ab.conversion'],
+    limit: 1000,
+);
 ```
 
 ### Storage API
 
 | Method | Purpose |
 |---|---|
-| `save(OutboxMessage)` | upsert by `id` (initial record or retry re-save) |
-| `saveBatch(list<OutboxMessage>)` | one multi-row `INSERT` (`BatchSavingStorageInterface`); what `Outbox::recordMany()` calls. New rows only — a duplicate id is the database's error |
-| `claim(array $types = [], int $limit = 1000)` | **what a worker calls.** Atomically flips up to `limit` `Pending` rows to `Processing` and returns them, `priority` DESC then `created_at` ASC |
-| `claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000)` | same claim, minus the rows still waiting out their backoff. What `Processor` calls |
-| `findPending(array $types = [], int $limit = 1000)` | read-only listing of pending rows, optional type filter, `priority` DESC then `created_at` ASC |
-| `markPublished(OutboxMessage)` | re-save with `Published` status — or delete the row, with `deletePublished: true` |
-| `markPublishedBatch(list<OutboxMessage>)` | the same for a whole batch in one statement (`BatchAcknowledgingStorageInterface`); what `yii3-outbox-clickhouse` calls |
-| `markFailed(OutboxMessage)` | re-save with `Failed` status |
+| `save(OutboxMessage)` | the application's write: upsert by `id`. Replaces the row together with whatever claim it carried |
+| `saveBatch(list<OutboxMessage>)` | one multi-row `INSERT`; what `Outbox::recordMany()` calls. New rows only — a duplicate id is the database's error |
+| `claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000)` | **what a worker calls.** Atomically flips up to `limit` ready `Pending` rows to `Processing` and returns them with a claim token, `priority` DESC then `created_at` ASC |
+| `findPending(array $types = [], int $limit = 1000)` | read-only listing of pending rows, optional type filter, same order |
+| `release(OutboxMessage): bool` | a worker returns a claimed message to `Pending` with its attempts. One guarded `UPDATE`; `false` when the claim is gone |
+| `markFailed(OutboxMessage): bool` | one guarded `UPDATE` to `Failed`; `false` when the claim is gone, or the row is already `Published` or `Failed` |
+| `markPublished(OutboxMessage)` | `UPDATE` to `Published` — or `DELETE`, with `deletePublished: true`. Not guarded by the claim |
+| `markPublishedBatch(list<OutboxMessage>)` | the same for a whole batch in one statement; what `yii3-outbox-clickhouse` calls |
 | `getById(string $id)` | single message or `null` |
-| `findFailed(array $types = [], int $limit = 1000)` | `Failed` rows, `priority` DESC then `created_at` ASC (`RequeueableStorageInterface`) |
+| `findFailed(array $types = [], int $limit = 1000)` | `Failed` rows, `priority` DESC then `created_at` ASC |
 | `requeue(OutboxMessage)` | one `UPDATE ... WHERE id = ? AND status = 'failed'`: back to `Pending`, attempts and claim cleared. `false` when the row is no longer `Failed` |
-| `stats()` | one `GROUP BY status` query → `OutboxStats` (`StatsAwareStorageInterface`) |
+| `stats()` | one `GROUP BY status` query → `OutboxStats` |
 | `deleteByStatus(OutboxStatus, ?DateTimeImmutable $olderThan = null)` | housekeeping (e.g. purge `Published`), optionally only rows created before `$olderThan`; unnecessary with `deletePublished: true` |
+| `deleteByAggregate(list<string> $aggregateIds, list<string> $types = [])` | one `DELETE` of everything the outbox holds about the given aggregates, whatever the status |
 | `findStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000)` | rows still `Processing` whose claim is older than the threshold |
 | `releaseStaleClaims(DateTimeImmutable $claimedBefore, int $limit = 1000)` | puts those rows back to `Pending`; returns how many |
 
+`DbOutboxStorage` implements both interfaces of the core: `StorageInterface`
+(the first nine methods, for the application and a worker) and
+`ManageableStorageInterface` (the rest, for an operator).
+
 #### The backoff never reaches PHP
 
-`DbOutboxStorage` implements `Rasuvaeff\Yii3Outbox\RetryAwareStorageInterface`,
-so `Processor` claims through `claimReady()` and a message whose retry delay has
-not elapsed is never taken from the table. Before, every `Pending` row was
-claimed and the core wrote the not-yet-due ones straight back — two writes per
-backing-off message per iteration, each occupying a slot in `batchSize` that a
-ready message could have used.
+`Processor` claims through `claimReady()`, so a message whose retry delay has
+not elapsed is never taken from the table — rather than claimed, discarded in
+PHP and written straight back, two writes per backing-off message per
+iteration and a slot of `batchSize` a ready message could have used.
 
 The extra condition is one clause:
 
@@ -204,21 +212,50 @@ Two things change for an operator:
 - A message that has spent its attempts is marked `Failed` up to
   `delaySeconds` later than before, since it waits for a batch that includes it.
 
-#### `claim()` vs `findPending()`
+#### `claimReady()` vs `findPending()`
 
-`claim()` is the primitive a worker must use, and the one `Processor` calls.
-It runs inside a transaction: it selects the pending ids, stamps them
-`Processing` with a random `claimed_by` token, then re-reads exactly the rows
-carrying that token. Two workers polling concurrently therefore never receive
-the same message.
+`claimReady()` is the primitive a worker must use, and the one `Processor`
+calls. It runs inside a transaction: it selects the ready pending ids, stamps
+them `Processing` with a random `claimed_by` token, then re-reads exactly the
+rows carrying that token. Two workers polling concurrently therefore never
+receive the same message.
 
 `findPending()` is a plain read. Nothing is locked or marked, so two workers
 polling it both get the same rows and publish the same message twice. Use it
 for dashboards, admin screens and diagnostics — never as a worker's fetch.
 
-Every claimed message must reach a terminal state: `markPublished()`,
-`markFailed()`, or `save($message->withStatus(OutboxStatus::Pending))` to
-release it.
+Every claimed message must reach an outcome: `markPublished()`, `markFailed()`,
+or `release()` to put it back.
+
+#### A worker's outcome never inserts and never overrides
+
+`save()` is the application's write. Everything a worker writes is an `UPDATE`
+(or a `DELETE`) with a `WHERE`, so two things that used to go wrong no longer
+can:
+
+| Situation | Before 3.0 | Now |
+|---|---|---|
+| `releaseStaleClaims()` took a slow worker's claim, another worker published the message, the slow one then reports a retry or a failure | the row went back to `Pending` or turned `Failed`; with `deletePublished: true` it was created again | `release()` and `markFailed()` return `false`: the claim token in their `WHERE` no longer matches |
+| the application deleted a row while a worker was delivering it, and the delivery failed | the row was written back with its old payload | nothing matches the `WHERE`; the row stays deleted |
+
+The token is what `claimReady()` wrote into `claimed_by`; every claimed
+`OutboxMessage` carries it (`getClaimToken()`). `markPublished()` ignores it on
+purpose — see [below](#acknowledging-a-batch-and-whether-to-keep-what-was-sent).
+`Processor` logs a refused outcome as a warning and moves on.
+
+#### Erasing what the outbox holds about a subject
+
+```php
+$db->transaction(static function () use ($users, $storage, $userId): void {
+    $users->forget($userId);
+    $storage->deleteByAggregate([$userId]);                     // every status
+    // or only some types: deleteByAggregate([$userId], ['user.exported'])
+});
+```
+
+A message a worker is delivering at that moment may still reach its consumer.
+It cannot come back into the table: the worker's outcome is an `UPDATE` that
+finds no row.
 
 **Several workers on MySQL or PostgreSQL: `skipLocked: true`.** The token
 scheme is correct with any number of workers, but their claims serialise on
@@ -237,7 +274,7 @@ MySQL 8+ and PostgreSQL 9.5+ only. SQLite has no `FOR` clause and rejects the
 claim with `NotSupportedException` at query time — keep the flag off in a
 SQLite-backed test environment.
 
-**Isolation on MySQL and MariaDB.** `claim()`, `claimReady()` and
+**Isolation on MySQL and MariaDB.** `claimReady()` and
 `releaseStaleClaims()` select ids and then update them under a guard
 (`status = 'pending'`, the staleness predicate) that re-checks every row, so
 they run their transaction as `READ COMMITTED` on the MySQL driver whatever the
@@ -252,9 +289,9 @@ defaults), not `STATEMENT`.
 
 #### Recovering stale claims
 
-A worker killed between `claim()` and the finalising write — SIGKILL under
+A worker killed between `claimReady()` and its outcome — SIGKILL under
 supervisor or k8s, an OOM, a daemon timeout — leaves its rows in `Processing`,
-and no amount of retry logic brings them back on its own. `claim()` stamps
+and no amount of retry logic brings them back on its own. `claimReady()` stamps
 `claimed_at`, so an abandoned claim is distinguishable from a fresh one:
 
 ```php
@@ -270,7 +307,8 @@ $released = $storage->releaseStaleClaims($threshold);
 Run the release from a cron or a supervisor hook, with a threshold comfortably
 longer than the slowest batch: releasing a claim a live worker still holds
 means the message is delivered twice, which the at-least-once contract permits
-but nobody enjoys. A `Processing` row with no timestamp counts as stale, whether
+but nobody enjoys. That worker's `release()` and `markFailed()` are refused
+afterwards; its `markPublished()` still lands. A `Processing` row with no timestamp counts as stale, whether
 it was left by a version predating the column or written by `save()` — which
 always clears `claimed_by` along with `claimed_at`. Neither row is held by a
 live claim, which is exactly what the missing `claimed_by` says.
@@ -290,8 +328,8 @@ $stats->oldestPendingAgeSeconds($clock->now());   // how far behind the worker i
 Three housekeeping commands — `Console\PurgeOutboxCommand`,
 `Console\ReleaseStaleOutboxClaimsCommand`, `Console\RequeueFailedOutboxCommand`
 — are registered for `yiisoft/yii-console` (they work in any Symfony Console
-application; the container needs a `StorageInterface` bound to
-`DbOutboxStorage`, which `config/di.php` does):
+application; they take a `ManageableStorageInterface`, which `config/di.php`
+binds to `DbOutboxStorage`):
 
 ```bash
 ./yii outbox:release-stale --claimed-before=15m        # the cron above; default 15m, --limit=1000
@@ -315,27 +353,26 @@ new DbOutboxStorage(db: $connection, requireTransaction: true);
 // or params: 'require_transaction' => true
 ```
 
-A `save()` that would create a new row — what `record()` does — then throws
-`Exception\OutboxWriteOutsideTransactionException` unless a transaction is
-open on the connection; `saveBatch()` (behind `recordMany()`) likewise. A
-worker updating an existing row between attempts is not affected: the guard
-checks whether the row exists, which is the one extra query the mode costs.
+`save()` and `saveBatch()` — what `record()` and `recordMany()` call — then
+throw `Exception\OutboxWriteOutsideTransactionException` unless a transaction is
+open on the connection. A worker is not affected: it never calls either, its
+outcomes go through `release()`, `markFailed()` and `markPublished()`. Recording
+an id that already exists is the application's write too, so it needs the
+transaction as well.
 
 The `$types` filter lets several consumers — a generic `Processor` and a
-specialized exporter — share one outbox. Because `claim()` hands each message
+specialized exporter — share one outbox. Because `claimReady()` hands each message
 to exactly one caller, their type sets must not overlap: a message matching
 both is delivered only to whichever worker claimed it first.
 
 #### Acknowledging a batch, and whether to keep what was sent
 
-`markPublished()` is one upsert per message. A consumer that delivers a batch
-as a unit — `yii3-outbox-clickhouse` writes one bulk insert per group — used to
-acknowledge a thousand-message group with a thousand statements in the OLTP
-database. `DbOutboxStorage` implements `BatchAcknowledgingStorageInterface`
-from the core, and such a consumer acknowledges the whole group through
-`markPublishedBatch()`: one `UPDATE … WHERE id IN (…)` per distinct attempt
-stamp, which for a group acknowledged together is one statement. Each row ends
-up exactly as `markPublished()` would have left it.
+`markPublished()` is one statement per message. A consumer that delivers a
+batch as a unit — `yii3-outbox-clickhouse` writes one bulk insert per group —
+acknowledges the whole group through `markPublishedBatch()` instead: one
+`UPDATE … WHERE id IN (…)` per distinct attempt stamp, which for a group
+acknowledged together is one statement. Each row ends up exactly as
+`markPublished()` would have left it.
 
 What happens to an acknowledged row is a constructor flag:
 
@@ -358,9 +395,9 @@ the sink write and the acknowledgement leaves the row `Processing`, the
 stale-claim release returns it to `Pending`, and it is delivered again and
 deduplicated downstream.
 
-The acknowledgement carries no `status = 'processing'` guard on purpose. It
-runs after a successful delivery and a row is immutable apart from its status,
-so acknowledging it is right whatever state it is in: a row the stale-claim
+The acknowledgement carries no `status = 'processing'` guard and no claim
+token on purpose. It runs after a successful delivery, so acknowledging the
+row is right whatever state it is in: a row the stale-claim
 cron released and a second worker re-claimed is acknowledged by the first
 worker's batch all the same, and the second worker's own acknowledgement then
 finds nothing to do. A guard would only leave the released row in place — a
@@ -368,10 +405,10 @@ guaranteed second delivery.
 
 ### Yii3 DI
 
-The config-plugin binds `StorageInterface` to `DbOutboxStorage` from
-`config/di.php`. Core `yii3-outbox` binds nothing, so this backend (or the
-application) is the single source of `StorageInterface`. Set the table name in
-params:
+The config-plugin binds `StorageInterface` and `ManageableStorageInterface` to
+one `DbOutboxStorage` from `config/di.php`. The core `rasuvaeff/outbox` ships no
+config, so this backend (or the application) is their single source. Set the
+table name in params:
 
 ```php
 // config/common/params.php
@@ -410,8 +447,11 @@ make test-coverage
 make mutation
 ```
 
-Core `yii3-outbox` is consumed via a path repository while unpublished — see
-[AGENTS.md](AGENTS.md) for the monorepo-root Docker invocation.
+The Integration suite runs every scenario of
+[`rasuvaeff/outbox-testing`](https://github.com/rasuvaeff/outbox-testing)
+against the migrated table, on SQLite and — in the `database-integration` job —
+on MySQL, MariaDB and PostgreSQL. See [AGENTS.md](AGENTS.md) for running it
+locally.
 
 ## License
 

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3OutboxDb\Tests\Integration;
 
-use Rasuvaeff\Yii3Outbox\OutboxMessage;
+use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
@@ -145,7 +145,7 @@ final class MigrationTest
         $storage->save($message);
 
         Assert::count($storage->findPending(), 1);
-        Assert::count($storage->claim(), 1);
+        Assert::count($storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000), 1);
         Assert::count($storage->findStaleClaims(new \DateTimeImmutable('2099-01-01 00:00:00')), 1);
     }
 }

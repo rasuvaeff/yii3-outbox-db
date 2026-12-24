@@ -6,8 +6,7 @@ namespace Rasuvaeff\Yii3OutboxDb\Console;
 
 use InvalidArgumentException;
 use Psr\Clock\ClockInterface;
-use Rasuvaeff\Yii3Outbox\StorageInterface;
-use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
+use Rasuvaeff\Outbox\ManageableStorageInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -16,7 +15,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 /**
  * Puts the `Processing` rows a killed worker left behind back to `Pending`,
- * through {@see DbOutboxStorage::releaseStaleClaims()}. Run it on a schedule
+ * through {@see ManageableStorageInterface::releaseStaleClaims()}. Run it on a schedule
  * with a threshold comfortably longer than the slowest batch.
  *
  * @api
@@ -25,7 +24,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 final class ReleaseStaleOutboxClaimsCommand extends Command
 {
     public function __construct(
-        private readonly StorageInterface $storage,
+        private readonly ManageableStorageInterface $storage,
         private readonly ?ClockInterface $clock = null,
     ) {
         parent::__construct();
@@ -42,12 +41,6 @@ final class ReleaseStaleOutboxClaimsCommand extends Command
     #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        if (!$this->storage instanceof DbOutboxStorage) {
-            $output->writeln(sprintf('<error>outbox:release-stale needs %s, got %s</error>', DbOutboxStorage::class, $this->storage::class));
-
-            return Command::INVALID;
-        }
-
         $claimedBeforeOption = $input->getOptions()['claimed-before'] ?? null;
 
         if (!is_string($claimedBeforeOption)) {

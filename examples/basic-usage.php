@@ -5,10 +5,10 @@ declare(strict_types=1);
 require __DIR__ . '/../vendor/autoload.php';
 
 use Psr\Clock\ClockInterface;
-use Rasuvaeff\Yii3Outbox\Outbox;
-use Rasuvaeff\Yii3Outbox\OutboxMessage;
-use Rasuvaeff\Yii3Outbox\OutboxStatus;
-use Rasuvaeff\Yii3Outbox\RetryPolicy;
+use Rasuvaeff\Outbox\Outbox;
+use Rasuvaeff\Outbox\OutboxMessage;
+use Rasuvaeff\Outbox\OutboxStatus;
+use Rasuvaeff\Outbox\RetryPolicy;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
@@ -35,7 +35,7 @@ $db->open();
 
 // the bundled migration is the schema's single source of truth — a hand-written
 // CREATE TABLE here silently drifts (this example used to miss `claimed_by`,
-// which claim() needs)
+// which claimReady() needs)
 $builder = new MigrationBuilder(db: $db, informer: new NullMigrationInformer());
 (new M260611000000CreateOutboxTable())->up($builder);
 (new M260820000000AddOutboxClaimedAt())->up($builder);
@@ -66,7 +66,8 @@ echo "4. The unrelated event is untouched:\n";
 echo '   pending order.created: ' . count($storage->findPending(types: ['order.created'])) . "\n";
 
 echo "5. A worker dies right after claiming — recovery puts the row back:\n";
-$storage->claim(types: ['order.created']);
+$policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
+$stuck = $storage->claimReady($policy->readyThreshold($clock->now()), $policy->getMaxAttempts(), ['order.created']);
 
 // Fifteen minutes later the claim is clearly abandoned: in a real worker the
 // threshold is `$clock->now()->modify('-15 minutes')`, computed at recovery
@@ -77,8 +78,12 @@ echo '   stuck in Processing: ' . count($storage->findStaleClaims($threshold)) .
 echo '   released: ' . $storage->releaseStaleClaims($threshold) . "\n";
 echo '   pending order.created again: ' . count($storage->findPending(types: ['order.created'])) . "\n";
 
+// The worker was not dead after all, only slow, and now reports a failure.
+// Its claim token no longer matches the row, so nothing is written.
+echo '   the late worker marks it failed: ' . ($storage->markFailed($stuck[0]) ? 'accepted' : 'refused, the claim is gone') . "\n";
+echo '   still pending: ' . count($storage->findPending(types: ['order.created'])) . "\n";
+
 echo "6. A message waiting out its backoff is not claimed at all:\n";
-$policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
 $storage->save(new OutboxMessage(
     id: 'retrying',
     type: 'order.created',

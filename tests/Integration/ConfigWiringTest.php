@@ -4,9 +4,10 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3OutboxDb\Tests\Integration;
 
-use Rasuvaeff\Yii3Outbox\OutboxMessage;
-use Rasuvaeff\Yii3Outbox\OutboxStatus;
-use Rasuvaeff\Yii3Outbox\StorageInterface;
+use Rasuvaeff\Outbox\ManageableStorageInterface;
+use Rasuvaeff\Outbox\OutboxMessage;
+use Rasuvaeff\Outbox\OutboxStatus;
+use Rasuvaeff\Outbox\StorageInterface;
 use Rasuvaeff\Yii3OutboxDb\Console\PurgeOutboxCommand;
 use Rasuvaeff\Yii3OutboxDb\Console\ReleaseStaleOutboxClaimsCommand;
 use Rasuvaeff\Yii3OutboxDb\Console\RequeueFailedOutboxCommand;
@@ -26,11 +27,11 @@ use Yiisoft\Test\Support\SimpleCache\MemorySimpleCache;
 
 /**
  * Exercises the package `config/di.php`, which is covered by neither cs, psalm,
- * nor the unit suite. The backend must bind exactly the swappable
- * `StorageInterface` key and nothing the core package already binds —
- * yiisoft/config rejects duplicate keys across vendor packages. The core
- * `yii3-outbox` ships no `config/di.php`, so the application or this backend is
- * the single source of `StorageInterface`. Whether the family merges cleanly is
+ * nor the unit suite. The backend binds the two swappable storage interfaces
+ * and nothing the core package already binds — yiisoft/config rejects
+ * duplicate keys across vendor packages. The core `rasuvaeff/outbox` ships no
+ * config at all, so the application or this backend is the single source of
+ * `StorageInterface` and `ManageableStorageInterface`. Whether the family merges cleanly is
  * `bin/config-merge-harness @outbox` in the monorepo — no test here can see
  * the sibling packages.
  */
@@ -40,10 +41,27 @@ final class ConfigWiringTest
 {
     public function bindsOnlyItsOwnKeys(): void
     {
-        // OutboxTableName is this package's own type; the core binds neither it
-        // nor StorageInterface, so there is nothing for yiisoft/config to call
-        // a duplicate
-        Assert::same(array_keys($this->loadDb([])), [OutboxTableName::class, StorageInterface::class]);
+        // OutboxTableName and DbOutboxStorage are this package's own types; the
+        // core binds neither them nor its two storage interfaces, so there is
+        // nothing for yiisoft/config to call a duplicate
+        Assert::same(array_keys($this->loadDb([])), [
+            OutboxTableName::class,
+            StorageInterface::class,
+            ManageableStorageInterface::class,
+            DbOutboxStorage::class,
+        ]);
+    }
+
+    public function bothInterfacesResolveToTheOneDbStorage(): void
+    {
+        $definitions = $this->loadDb([]);
+        $storage = new DbOutboxStorage($this->sqlite());
+
+        foreach ([StorageInterface::class, ManageableStorageInterface::class] as $interface) {
+            $factory = $definitions[$interface];
+            Assert::true(is_callable($factory));
+            Assert::same($factory($storage), $storage);
+        }
     }
 
     public function tableNameFactoryAppliesThePrefix(): void
@@ -105,7 +123,7 @@ final class ConfigWiringTest
         // the only observable effect on SQLite: the FOR clause is rejected
         Expect::exception(NotSupportedException::class);
 
-        $storage->claim();
+        $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000);
     }
 
     public function paramsRegisterTheThreeConsoleCommands(): void
@@ -138,17 +156,17 @@ final class ConfigWiringTest
     /**
      * @param array<string, mixed> $params
      */
-    private function resolveStorage(array $params): StorageInterface
+    private function resolveStorage(array $params): DbOutboxStorage
     {
         $definitions = $this->loadDb($params);
-        $factory = $definitions[StorageInterface::class];
+        $factory = $definitions[DbOutboxStorage::class];
         Assert::true(is_callable($factory));
 
         $tableFactory = $definitions[OutboxTableName::class];
         Assert::true(is_callable($tableFactory));
 
         $storage = $factory($this->sqlite(), $tableFactory());
-        Assert::instanceOf($storage, StorageInterface::class);
+        Assert::instanceOf($storage, DbOutboxStorage::class);
 
         return $storage;
     }

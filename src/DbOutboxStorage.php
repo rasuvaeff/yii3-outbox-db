@@ -5,69 +5,54 @@ declare(strict_types=1);
 namespace Rasuvaeff\Yii3OutboxDb;
 
 use Psr\Clock\ClockInterface;
-use Rasuvaeff\Yii3Outbox\BatchAcknowledgingStorageInterface;
-use Rasuvaeff\Yii3Outbox\BatchSavingStorageInterface;
-use Rasuvaeff\Yii3Outbox\OutboxMessage;
-use Rasuvaeff\Yii3Outbox\OutboxStats;
-use Rasuvaeff\Yii3Outbox\OutboxStatus;
-use Rasuvaeff\Yii3Outbox\RequeueableStorageInterface;
-use Rasuvaeff\Yii3Outbox\RetryAwareStorageInterface;
-use Rasuvaeff\Yii3Outbox\StatsAwareStorageInterface;
-use Rasuvaeff\Yii3Outbox\StorageInterface;
+use Rasuvaeff\Outbox\ManageableStorageInterface;
+use Rasuvaeff\Outbox\OutboxMessage;
+use Rasuvaeff\Outbox\OutboxStats;
+use Rasuvaeff\Outbox\OutboxStatus;
+use Rasuvaeff\Outbox\StorageInterface;
 use Rasuvaeff\Yii3OutboxDb\Exception\OutboxWriteOutsideTransactionException;
 use Yiisoft\Db\Connection\ConnectionInterface;
 use Yiisoft\Db\Query\Query;
 use Yiisoft\Db\Transaction\TransactionInterface;
 
 /**
- * SQL-backed {@see StorageInterface}.
+ * SQL-backed {@see StorageInterface} and {@see ManageableStorageInterface}.
  *
- * It implements {@see RetryAwareStorageInterface}, so `Processor` claims
- * through {@see self::claimReady()} and a message still waiting out its backoff
- * is never taken from the table — rather than claimed, discarded in PHP and
- * written straight back.
+ * The two kinds of writes the core tells apart are two kinds of statements
+ * here. {@see self::save()} and {@see self::saveBatch()} — the application's —
+ * insert. Everything a worker writes — {@see self::release()},
+ * {@see self::markFailed()}, {@see self::markPublished()},
+ * {@see self::markPublishedBatch()} — is an `UPDATE` (or a `DELETE`) with a
+ * `WHERE` clause and never creates a row: a message erased or recorded again
+ * while it was being delivered does not come back with the worker's outcome.
  *
- * It also implements {@see BatchAcknowledgingStorageInterface}: a consumer that
- * delivers a batch as a unit acknowledges it through
- * {@see self::markPublishedBatch()} with one statement instead of one upsert
- * per message. Whether an acknowledged row stays as `Published` or is deleted
- * is `$deletePublished`, and it governs {@see self::markPublished()} too — every
- * producer of acknowledgements then agrees on what the table holds.
+ * {@see self::claimReady()} writes one random token per call into
+ * `claimed_by` and hands it out on every message. `release()` and
+ * `markFailed()` put it into their `WHERE`, so a worker whose claim
+ * {@see self::releaseStaleClaims()} took away changes nothing and gets
+ * `false`. `markPublished()` deliberately ignores it.
  *
- * The other optional capabilities of the core are here too:
- * {@see BatchSavingStorageInterface} (one multi-row insert for
- * `Outbox::recordMany()`), {@see RequeueableStorageInterface} (`Failed` back
- * to `Pending`, decided by the row's current status in one `UPDATE`) and
- * {@see StatsAwareStorageInterface} (one `GROUP BY status` query).
- *
- * Beyond the interfaces it exposes two operational helpers that no storage
- * contract can express: {@see self::deleteByStatus()} for retention, and
- * {@see self::findStaleClaims()} / {@see self::releaseStaleClaims()} for the
- * rows a killed worker leaves behind in `Processing`.
+ * Whether an acknowledged row stays as `Published` or is deleted is
+ * `$deletePublished`, and it governs both `markPublished()` and
+ * `markPublishedBatch()` — every producer of acknowledgements then agrees on
+ * what the table holds.
  *
  * With `skipLocked: true` the claim selects its candidate ids with
  * `FOR UPDATE SKIP LOCKED`, so two workers claiming at once take disjoint rows
  * without one waiting on the other's row locks. MySQL 8+ and PostgreSQL 9.5+
  * only: SQLite has no `FOR` clause and rejects the claim at query time.
  *
- * With `requireTransaction: true` a write that creates a new row — the one
- * `Outbox::record()` makes — throws {@see OutboxWriteOutsideTransactionException}
+ * With `requireTransaction: true` {@see self::save()} and
+ * {@see self::saveBatch()} throw {@see OutboxWriteOutsideTransactionException}
  * unless a transaction is open on the connection. The outbox pattern only holds
  * when that write commits with the business row, and this is the cheap way to
  * catch a `record()` that was placed outside the transaction, in the
- * environment where it is cheap to catch: development and CI. A state change
- * on an existing row — a worker saving a message back as `Pending`, a release —
- * is not subject to it, which costs one existence check per non-transactional
- * `save()` in that mode.
+ * environment where it is cheap to catch: development and CI. A worker calls
+ * neither method, so its writes are not subject to it.
  *
  * @api
  */
-final readonly class DbOutboxStorage implements
-    RetryAwareStorageInterface,
-    BatchAcknowledgingStorageInterface,
-    BatchSavingStorageInterface,
-    RequeueableStorageInterface,
-    StatsAwareStorageInterface
+final readonly class DbOutboxStorage implements ManageableStorageInterface
 {
     private OutboxRowMapper $mapper;
 
@@ -81,7 +66,7 @@ final readonly class DbOutboxStorage implements
      *                              no `deleteByStatus(Published)` purge, at the
      *                              price of the audit trail of what was sent
      * @param bool $requireTransaction throw {@see OutboxWriteOutsideTransactionException}
-     *                                 when a new row is written with no
+     *                                 when a message is recorded with no
      *                                 transaction open — see the class description
      * @param bool $skipLocked claim with `FOR UPDATE SKIP LOCKED` (MySQL 8+,
      *                         PostgreSQL 9.5+; not SQLite) — see the class description
@@ -102,10 +87,14 @@ final readonly class DbOutboxStorage implements
         $this->mapper = new OutboxRowMapper();
     }
 
+    /**
+     * An upsert by id: the row is inserted, or replaced together with whatever
+     * claim it carried.
+     */
     #[\Override]
     public function save(OutboxMessage $message): void
     {
-        if ($this->requireTransaction && !$this->inTransaction() && !$this->exists($message->getId())) {
+        if ($this->requireTransaction && !$this->inTransaction()) {
             throw new OutboxWriteOutsideTransactionException(sprintf(
                 'Outbox message "%s" is being recorded outside a transaction; Outbox::record() must run inside the business transaction',
                 $message->getId(),
@@ -146,16 +135,6 @@ final readonly class DbOutboxStorage implements
         $this->db->createCommand()->insertBatch(table: $this->table, rows: $rows)->execute();
     }
 
-    private function inTransaction(): bool
-    {
-        return $this->db->getTransaction()?->isActive() === true;
-    }
-
-    private function exists(string $id): bool
-    {
-        return (new Query($this->db))->from($this->table)->where(condition: ['id' => $id])->exists();
-    }
-
     #[\Override]
     public function findPending(
         array $types = [],
@@ -173,33 +152,6 @@ final readonly class DbOutboxStorage implements
     }
 
     /**
-     * @param list<string> $types
-     *
-     * @return list<OutboxMessage>
-     */
-    private function findByStatus(OutboxStatus $status, array $types, int $limit): array
-    {
-        $query = (new Query($this->db))
-            ->from($this->table)
-            ->where(condition: ['status' => $status->value])
-            ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
-            ->limit($limit);
-
-        if ($types !== []) {
-            $query->andWhere(['type' => $types]);
-        }
-
-        $messages = [];
-
-        foreach ($query->all() as $row) {
-            /** @var array<array-key, mixed> $row */
-            $messages[] = $this->mapper->map(row: $row);
-        }
-
-        return $messages;
-    }
-
-    /**
      * One `UPDATE ... WHERE id = :id AND status = 'failed'`: the row's current
      * status decides, not the caller's snapshot, so a message a worker or
      * another operator moved meanwhile is left alone.
@@ -209,13 +161,7 @@ final readonly class DbOutboxStorage implements
     {
         $updated = $this->db->createCommand()->update(
             table: $this->table,
-            columns: [
-                'status' => OutboxStatus::Pending->value,
-                'attempts' => 0,
-                'last_attempt_at' => null,
-                'claimed_by' => null,
-                'claimed_at' => null,
-            ],
+            columns: $this->outcomeColumns(OutboxStatus::Pending, 0, null),
             condition: ['id' => $message->getId(), 'status' => OutboxStatus::Failed->value],
         )->execute();
 
@@ -258,14 +204,11 @@ final readonly class DbOutboxStorage implements
         );
     }
 
-    #[\Override]
-    public function claim(
-        array $types = [],
-        int $limit = 1000,
-    ): array {
-        return $this->claimWhere($types, $limit, null);
-    }
-
+    /**
+     * Selects the candidate ids, updates them under a `status = 'pending'`
+     * guard with a fresh token, and reads back what the token now marks. The
+     * `UPDATE` decides who got a row, so two workers never share one.
+     */
     #[\Override]
     public function claimReady(
         \DateTimeImmutable $readyThreshold,
@@ -273,7 +216,7 @@ final readonly class DbOutboxStorage implements
         array $types = [],
         int $limit = 1000,
     ): array {
-        return $this->claimWhere($types, $limit, [
+        $ready = [
             'or',
             // Not an optimisation: an exhausted message can only ever be
             // marked Failed, and the caller can only fail what this method
@@ -282,34 +225,19 @@ final readonly class DbOutboxStorage implements
             ['>=', 'attempts', $maxAttempts],
             ['last_attempt_at' => null],
             ['<=', 'last_attempt_at', $this->mapper->formatDateTime($readyThreshold)],
-        ]);
-    }
+        ];
 
-    /**
-     * The claim both public entry points run, with an optional extra predicate
-     * on which rows are eligible.
-     *
-     * @param list<string> $types
-     * @param array<array-key, mixed>|null $eligible
-     *
-     * @return list<OutboxMessage>
-     */
-    private function claimWhere(array $types, int $limit, ?array $eligible): array
-    {
-        return $this->db->transaction(function () use ($types, $limit, $eligible): array {
+        return $this->db->transaction(function () use ($types, $limit, $ready): array {
             $query = (new Query($this->db))
                 ->select('id')
                 ->from($this->table)
                 ->where(condition: ['status' => OutboxStatus::Pending->value])
+                ->andWhere($ready)
                 ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
                 ->limit($limit);
 
             if ($types !== []) {
                 $query->andWhere(['type' => $types]);
-            }
-
-            if ($eligible !== null) {
-                $query->andWhere($eligible);
             }
 
             // Rows another worker holds locked are skipped rather than waited
@@ -325,13 +253,13 @@ final readonly class DbOutboxStorage implements
                 return [];
             }
 
-            $claimId = bin2hex(random_bytes(8));
+            $token = bin2hex(random_bytes(8));
 
             $this->db->createCommand()->update(
                 table: $this->table,
                 columns: [
                     'status' => OutboxStatus::Processing->value,
-                    'claimed_by' => $claimId,
+                    'claimed_by' => $token,
                     'claimed_at' => $this->mapper->formatDateTime($this->now()),
                 ],
                 condition: ['id' => $ids, 'status' => OutboxStatus::Pending->value],
@@ -339,7 +267,7 @@ final readonly class DbOutboxStorage implements
 
             $rows = (new Query($this->db))
                 ->from($this->table)
-                ->where(condition: ['claimed_by' => $claimId, 'status' => OutboxStatus::Processing->value])
+                ->where(condition: ['claimed_by' => $token, 'status' => OutboxStatus::Processing->value])
                 ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
                 ->all();
 
@@ -347,31 +275,47 @@ final readonly class DbOutboxStorage implements
 
             foreach ($rows as $row) {
                 /** @var array<array-key, mixed> $row */
-                $messages[] = $this->mapper->map(row: $row);
+                $messages[] = $this->mapper->map(row: $row)->withClaimToken($token);
             }
 
             return $messages;
         }, $this->selectThenUpdateIsolation());
     }
 
+    /**
+     * One `UPDATE ... WHERE id = :id AND status = 'processing' AND claimed_by = :token`.
+     * The row decides, not the caller's copy: nothing matches once the claim
+     * was released as stale, taken over, or the row was deleted or recorded
+     * again.
+     */
+    #[\Override]
+    public function release(OutboxMessage $message): bool
+    {
+        $condition = ['id' => $message->getId(), 'status' => OutboxStatus::Processing->value];
+        $token = $message->getClaimToken();
+
+        if ($token !== null) {
+            $condition['claimed_by'] = $token;
+        }
+
+        return $this->settle($message, OutboxStatus::Pending, $condition);
+    }
+
     #[\Override]
     public function markPublished(OutboxMessage $message): void
     {
-        if ($this->deletePublished) {
-            $this->deleteByIds([$message->getId()]);
-
-            return;
-        }
-
-        $this->save(message: $message->withStatus(OutboxStatus::Published));
+        $this->markPublishedBatch([$message]);
     }
 
     /**
-     * No `status = 'processing'` guard on purpose. The acknowledgement comes
-     * after a successful delivery and a row is immutable apart from its status,
-     * so acknowledging it is right whatever state it is in — a guard would only
-     * leave a row that `releaseStaleClaims()` put back to `Pending` in place,
-     * and that is a guaranteed second delivery.
+     * No `status = 'processing'` guard and no claim token, on purpose. The
+     * acknowledgement comes after a successful delivery, so it is right
+     * whatever state the row is in and whoever claimed it since — a guard
+     * would only leave a row that `releaseStaleClaims()` put back to `Pending`
+     * in place, and that is a guaranteed second delivery.
+     *
+     * An `UPDATE` (or a `DELETE`) by id all the same: a row that is gone is
+     * not created.
      */
     #[\Override]
     public function markPublishedBatch(array $messages): void
@@ -381,45 +325,51 @@ final readonly class DbOutboxStorage implements
         }
 
         if ($this->deletePublished) {
-            $this->deleteByIds(array_map(static fn(OutboxMessage $message): string => $message->getId(), $messages));
+            $this->db->createCommand()->delete(
+                table: $this->table,
+                condition: ['id' => array_map(static fn(OutboxMessage $message): string => $message->getId(), $messages)],
+            )->execute();
 
             return;
         }
 
         // One UPDATE per distinct (attempts, last_attempt_at) pair, so each row
-        // ends up exactly as markPublished() would have left it. A batch
+        // ends up with the attempts its own message carries. A batch
         // acknowledged by one consumer shares the attempt stamp, so in practice
         // that is one statement.
         /** @var array<int, array<string, non-empty-list<string>>> $batches attempts → last_attempt_at ('' for none) → ids */
         $batches = [];
 
         foreach ($messages as $message) {
-            $lastAttemptAt = $message->getLastAttemptAt();
-            $stamp = $lastAttemptAt === null ? '' : $this->mapper->formatDateTime($lastAttemptAt);
-            $batches[$message->getAttempts()][$stamp][] = $message->getId();
+            $batches[$message->getAttempts()][$this->stamp($message) ?? ''][] = $message->getId();
         }
 
         foreach ($batches as $attempts => $byStamp) {
             foreach ($byStamp as $stamp => $ids) {
                 $this->db->createCommand()->update(
                     table: $this->table,
-                    columns: [
-                        'status' => OutboxStatus::Published->value,
-                        'attempts' => $attempts,
-                        'last_attempt_at' => $stamp === '' ? null : $stamp,
-                        'claimed_by' => null,
-                        'claimed_at' => null,
-                    ],
+                    columns: $this->outcomeColumns(OutboxStatus::Published, $attempts, $stamp === '' ? null : $stamp),
                     condition: ['id' => $ids],
                 )->execute();
             }
         }
     }
 
+    /**
+     * One guarded `UPDATE`, as {@see self::release()}. A copy without a claim
+     * token — read with {@see self::getById()} or {@see self::findPending()} —
+     * fails a row that is `Pending` or `Processing`; nothing fails a row that
+     * is `Published` or already `Failed`.
+     */
     #[\Override]
-    public function markFailed(OutboxMessage $message): void
+    public function markFailed(OutboxMessage $message): bool
     {
-        $this->save(message: $message->withStatus(OutboxStatus::Failed));
+        $token = $message->getClaimToken();
+        $condition = $token === null
+            ? ['id' => $message->getId(), 'status' => [OutboxStatus::Pending->value, OutboxStatus::Processing->value]]
+            : ['id' => $message->getId(), 'status' => OutboxStatus::Processing->value, 'claimed_by' => $token];
+
+        return $this->settle($message, OutboxStatus::Failed, $condition);
     }
 
     #[\Override]
@@ -449,11 +399,8 @@ final readonly class DbOutboxStorage implements
      * `claimed_by` and `claimed_at`. Neither is owned by a live claim — that is
      * what the missing `claimed_by` says — so releasing them is right in both
      * cases.
-     *
-     * @param positive-int $limit
-     *
-     * @return list<OutboxMessage>
      */
+    #[\Override]
     public function findStaleClaims(
         \DateTimeImmutable $claimedBefore,
         int $limit = 1000,
@@ -469,20 +416,20 @@ final readonly class DbOutboxStorage implements
     }
 
     /**
-     * Puts stale claims back to `Pending` so the next `claim()` picks them up,
-     * and returns how many rows were released.
+     * Puts stale claims back to `Pending` so the next claim picks them up, and
+     * returns how many rows were released.
      *
      * Attempts are left untouched: the message was never actually attempted by
-     * the worker that died, and {@see \Rasuvaeff\Yii3Outbox\RetryPolicy} still
+     * the worker that died, and {@see \Rasuvaeff\Outbox\RetryPolicy} still
      * caps how many times it can come back.
      *
      * Run it from a cron or a supervisor hook with a threshold comfortably
      * longer than the slowest batch — releasing a claim a live worker still
      * holds means the message is delivered twice, which the at-least-once
-     * contract allows but nobody enjoys.
-     *
-     * @param positive-int $limit
+     * contract allows but nobody enjoys. That worker's `release()` and
+     * `markFailed()` are refused afterwards; its `markPublished()` still lands.
      */
+    #[\Override]
     public function releaseStaleClaims(
         \DateTimeImmutable $claimedBefore,
         int $limit = 1000,
@@ -501,7 +448,7 @@ final readonly class DbOutboxStorage implements
             // again with a fresh timestamp. Updating on the id list alone would
             // then reset that live claim to Pending and hand the message to a
             // second worker while the first is still delivering it.
-            return $this->db->createCommand()->update(
+            $released = $this->db->createCommand()->update(
                 table: $this->table,
                 columns: ['status' => OutboxStatus::Pending->value, 'claimed_by' => null, 'claimed_at' => null],
                 condition: [
@@ -511,6 +458,8 @@ final readonly class DbOutboxStorage implements
                     $this->staleCondition($claimedBefore),
                 ],
             )->execute();
+
+            return max(0, $released);
         }, $this->selectThenUpdateIsolation());
     }
 
@@ -518,9 +467,8 @@ final readonly class DbOutboxStorage implements
      * Deletes every row in the given status — or, with $olderThan, only those
      * created before that moment, so a `Published` purge can keep the recent
      * rows an audit or a deduplication check may still want to see.
-     *
-     * @return int rows deleted
      */
+    #[\Override]
     public function deleteByStatus(OutboxStatus $status, ?\DateTimeImmutable $olderThan = null): int
     {
         $condition = ['status' => $status->value];
@@ -529,21 +477,110 @@ final readonly class DbOutboxStorage implements
             $condition = ['and', $condition, ['<', 'created_at', $this->mapper->formatDateTime($olderThan)]];
         }
 
-        return $this->db->createCommand()->delete(
-            table: $this->table,
-            condition: $condition,
-        )->execute();
+        return $this->delete($condition);
     }
 
     /**
-     * @param non-empty-list<string> $ids
+     * One `DELETE ... WHERE aggregate_id IN (...)`, whatever the status. Run
+     * it inside the transaction that erases the subject: a message a worker is
+     * delivering at that moment may still reach its consumer, but the worker's
+     * outcome cannot bring the row back.
      */
-    private function deleteByIds(array $ids): void
+    #[\Override]
+    public function deleteByAggregate(array $aggregateIds, array $types = []): int
     {
-        $this->db->createCommand()->delete(
+        if ($aggregateIds === []) {
+            return 0;
+        }
+
+        $condition = ['aggregate_id' => $aggregateIds];
+
+        if ($types !== []) {
+            $condition['type'] = $types;
+        }
+
+        return $this->delete($condition);
+    }
+
+    /**
+     * @param array<array-key, mixed> $condition
+     *
+     * @return int<0, max>
+     */
+    private function delete(array $condition): int
+    {
+        return max(0, $this->db->createCommand()->delete(table: $this->table, condition: $condition)->execute());
+    }
+
+    /**
+     * A worker's outcome as one guarded `UPDATE`; false when no row matched.
+     *
+     * @param array<string, mixed> $condition
+     */
+    private function settle(OutboxMessage $message, OutboxStatus $status, array $condition): bool
+    {
+        $updated = $this->db->createCommand()->update(
             table: $this->table,
-            condition: ['id' => $ids],
+            columns: $this->outcomeColumns($status, $message->getAttempts(), $this->stamp($message)),
+            condition: $condition,
         )->execute();
+
+        return $updated > 0;
+    }
+
+    /**
+     * What an outcome writes: the new status, the attempt stamp, and no claim.
+     *
+     * @return array<string, int|string|null>
+     */
+    private function outcomeColumns(OutboxStatus $status, int $attempts, ?string $lastAttemptAt): array
+    {
+        return [
+            'status' => $status->value,
+            'attempts' => $attempts,
+            'last_attempt_at' => $lastAttemptAt,
+            'claimed_by' => null,
+            'claimed_at' => null,
+        ];
+    }
+
+    private function stamp(OutboxMessage $message): ?string
+    {
+        $lastAttemptAt = $message->getLastAttemptAt();
+
+        return $lastAttemptAt === null ? null : $this->mapper->formatDateTime($lastAttemptAt);
+    }
+
+    private function inTransaction(): bool
+    {
+        return $this->db->getTransaction()?->isActive() === true;
+    }
+
+    /**
+     * @param list<string> $types
+     *
+     * @return list<OutboxMessage>
+     */
+    private function findByStatus(OutboxStatus $status, array $types, int $limit): array
+    {
+        $query = (new Query($this->db))
+            ->from($this->table)
+            ->where(condition: ['status' => $status->value])
+            ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
+            ->limit($limit);
+
+        if ($types !== []) {
+            $query->andWhere(['type' => $types]);
+        }
+
+        $messages = [];
+
+        foreach ($query->all() as $row) {
+            /** @var array<array-key, mixed> $row */
+            $messages[] = $this->mapper->map(row: $row);
+        }
+
+        return $messages;
     }
 
     private function staleQuery(\DateTimeImmutable $claimedBefore): Query
@@ -600,8 +637,6 @@ final readonly class DbOutboxStorage implements
      */
     private function toColumns(OutboxMessage $message): array
     {
-        $lastAttemptAt = $message->getLastAttemptAt();
-
         return [
             'id' => $message->getId(),
             'type' => $message->getType(),
@@ -609,7 +644,7 @@ final readonly class DbOutboxStorage implements
             'status' => $message->getStatus()->value,
             'created_at' => $this->mapper->formatDateTime($message->getCreatedAt()),
             'attempts' => $message->getAttempts(),
-            'last_attempt_at' => $lastAttemptAt === null ? null : $this->mapper->formatDateTime($lastAttemptAt),
+            'last_attempt_at' => $this->stamp($message),
             'aggregate_id' => $message->getAggregateId(),
             'priority' => $message->getPriority(),
             'claimed_by' => null,

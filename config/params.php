@@ -24,10 +24,10 @@ return [
         // delete an acknowledged row instead of keeping it as Published: no
         // deleteByStatus(Published) purge needed, no audit trail of what was sent
         'delete_published' => false,
-        // throw when Outbox::record()/recordMany() writes a new row with no
+        // throw when Outbox::record()/recordMany() writes with no
         // transaction open on the connection — the bug the outbox pattern
-        // cannot survive; costs one existence check per non-transactional
-        // save(), so enable it in development and CI
+        // cannot survive; a worker never records, so it is not affected;
+        // enable it in development and CI
         'require_transaction' => false,
         // claim with FOR UPDATE SKIP LOCKED so concurrent workers never wait on
         // each other's row locks; MySQL 8+ / PostgreSQL 9.5+ only, SQLite

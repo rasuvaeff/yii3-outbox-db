@@ -2,7 +2,8 @@
 
 declare(strict_types=1);
 
-use Rasuvaeff\Yii3Outbox\StorageInterface;
+use Rasuvaeff\Outbox\ManageableStorageInterface;
+use Rasuvaeff\Outbox\StorageInterface;
 use Rasuvaeff\Yii3OutboxDb\DbOutboxStorage;
 use Rasuvaeff\Yii3OutboxDb\OutboxTableName;
 use Yiisoft\Db\Connection\ConnectionInterface;
@@ -19,7 +20,11 @@ return [
             ((string) ($config['table_prefix'] ?? '')) . ((string) ($config['table'] ?? 'outbox')),
         );
     },
-    StorageInterface::class => static function (
+    // one object behind both interfaces: what a worker claims is what the
+    // console commands requeue, release and purge
+    StorageInterface::class => static fn(DbOutboxStorage $storage): StorageInterface => $storage,
+    ManageableStorageInterface::class => static fn(DbOutboxStorage $storage): ManageableStorageInterface => $storage,
+    DbOutboxStorage::class => static function (
         ConnectionInterface $db,
         OutboxTableName $table,
     ) use ($params): DbOutboxStorage {
