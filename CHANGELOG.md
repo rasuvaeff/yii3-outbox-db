@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 — 2026-12-24
 
-Version 3.0.0. See UPGRADE.md.
+See UPGRADE.md.
 
 - **Breaking:** the core is now `rasuvaeff/outbox` ^0.1 (namespace `Rasuvaeff\Outbox`) instead of `rasuvaeff/yii3-outbox`. This package keeps its name, namespace, table and migrations.
 - **Breaking:** `DbOutboxStorage` implements `StorageInterface` and `ManageableStorageInterface` of the new core. `claim()` is removed, use `claimReady()`. A worker returns a message with the new `release()`, not with `save()`.
