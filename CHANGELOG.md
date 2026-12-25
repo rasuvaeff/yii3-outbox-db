@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.1.0 — 2026-12-25
+
+See UPGRADE.md.
+
+- Fixed: on MySQL and MariaDB ids, types and aggregate ids that differ only in case or accents were the same value, because a `VARCHAR` compares by the collation of the server. A second `save()` under `mail:7` **silently overwrote** the message `Mail:7`; a claim for the type `order.created` handed out `Order.Created` as well; `deleteByAggregate(['user:1'])` deleted the messages of `User:1`. The new migration `M261225000000CompareOutboxKeysByBytes` turns the three columns into `VARBINARY` on both servers; it skips a column that is no longer a `VARCHAR` and does nothing on PostgreSQL and SQLite, which always compared bytes. It rebuilds the table once (#53).
+- The contract suite is `rasuvaeff/outbox-testing` ^0.2, which adds the three scenarios about exact comparison.
+
 ## 3.0.0 — 2026-12-24
 
 See UPGRADE.md.

@@ -22,6 +22,8 @@ Public API:
 - `Migration\M261003000000AddOutboxPriority` — `priority` + the claim-order index.
 - `Migration\M261223000000WidenOutboxPayload` — `payload` to `LONGTEXT`, MySQL
   driver only.
+- `Migration\M261225000000CompareOutboxKeysByBytes` — `id`, `type`, `aggregate_id`
+  to `VARBINARY`, MySQL driver only.
 
 The core contracts (`Outbox`, `OutboxMessage`, `StorageInterface`,
 `ManageableStorageInterface`, `RetryPolicy`, `Processor`) live in
@@ -214,6 +216,13 @@ make release-check
   `database-integration` can observe the regression — MySQL 8.4 and
   PostgreSQL pass without the fix. A new select-then-update transaction takes
   the same level.
+- **Keys compare byte for byte on every engine.** On MySQL and MariaDB that is
+  what `M261225000000CompareOutboxKeysByBytes` is for: a `VARCHAR` there compares by
+  the server's collation, so ids, types and aggregate ids that differ only in
+  case were one (#53). Any new column the storage compares for equality with an
+  application-chosen value must be `VARBINARY` on the MySQL driver, not
+  `string()`. `rasuvaeff/outbox-testing` ^0.2 carries the three scenarios; only
+  the `mysql` and `mariadb` legs of `database-integration` can fail them.
 - **`payload` stays `TEXT` on purpose.** Unbounded on PostgreSQL and SQLite,
   65,535 bytes on MySQL. Widening it to `MEDIUMTEXT` in a migration would force
   a table rebuild on every MySQL installation for a ceiling most never reach, so

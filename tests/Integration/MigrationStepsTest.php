@@ -8,6 +8,7 @@ use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload;
+use Rasuvaeff\Yii3OutboxDb\Migration\M261225000000CompareOutboxKeysByBytes;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Lifecycle\AfterTest;
@@ -25,6 +26,7 @@ use Yiisoft\Test\Support\SimpleCache\MemorySimpleCache;
 #[Covers(M260820000000AddOutboxClaimedAt::class)]
 #[Covers(M261003000000AddOutboxPriority::class)]
 #[Covers(M261223000000WidenOutboxPayload::class)]
+#[Covers(M261225000000CompareOutboxKeysByBytes::class)]
 final class MigrationStepsTest
 {
     private ConnectionInterface $db;
@@ -96,6 +98,17 @@ final class MigrationStepsTest
         $migration->down($this->builder);
 
         Assert::same($this->db->getTableSchema('outbox', true)?->getColumn('payload')?->getDbType(), 'text');
+    }
+
+    public function compareByBytesMigrationLeavesOtherDriversAlone(): void
+    {
+        $migration = new M261225000000CompareOutboxKeysByBytes();
+
+        // SQLite compares bytes already and cannot alter a column: an attempt would throw
+        $migration->up($this->builder);
+        $migration->down($this->builder);
+
+        Assert::same($this->db->getTableSchema('outbox', true)?->getColumn('id')?->getDbType(), 'varchar');
     }
 
     private function runDown(M260820000000AddOutboxClaimedAt|M261003000000AddOutboxPriority $migration): void

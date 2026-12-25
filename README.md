@@ -79,11 +79,27 @@ Migrations, in order:
 | `M260820000000AddOutboxClaimedAt` | adds `claimed_at` and the processing index, for stale-claim recovery |
 | `M261003000000AddOutboxPriority` | adds `priority` (`SMALLINT NOT NULL DEFAULT 0`) and the `(status, priority DESC, created_at)` index the claim scans |
 | `M261223000000WidenOutboxPayload` | MySQL and MariaDB only: widens `payload` from `TEXT` to `LONGTEXT` |
+| `M261225000000CompareOutboxKeysByBytes` | MySQL and MariaDB only: turns `id`, `type` and `aggregate_id` into `VARBINARY`, so they compare byte for byte |
 
 `down()` of `M260820000000AddOutboxClaimedAt` and `M261003000000AddOutboxPriority`
 works on MySQL and PostgreSQL only — `yiisoft/db-sqlite` cannot drop a column.
 `down()` of `M261223000000WidenOutboxPayload` keeps the wider column: narrowing it
 could cut stored messages.
+
+`down()` of `M261225000000CompareOutboxKeysByBytes` keeps the binary columns: back under a
+collation, messages that differ only in case would collide on the primary key.
+
+#### Ids, types and aggregate ids compare byte for byte
+
+`Mail:7` and `mail:7` are two messages, `Order.Created` and `order.created` are
+two types, `User:1` and `user:1` are two aggregates. PostgreSQL and SQLite
+always compared this way. On MySQL and MariaDB a `VARCHAR` compares by the
+collation of the server, which ignores case and accents, so before
+`M261225000000CompareOutboxKeysByBytes` the second `save()` overwrote the first
+message, a claim for one type handed out the other, and
+`deleteByAggregate()` deleted the other aggregate's messages. The migration
+turns the three columns into `VARBINARY`; it rebuilds the table once (see
+UPGRADE.md) and skips a column that is no longer a `VARCHAR`.
 
 #### Message priority
 

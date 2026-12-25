@@ -81,11 +81,28 @@ PostgreSQL — там имена индексов уникальны в пред
 | `M260820000000AddOutboxClaimedAt` | добавляет `claimed_at` и индекс для processing-выборки — для восстановления зависших claim'ов |
 | `M261003000000AddOutboxPriority` | добавляет `priority` (`SMALLINT NOT NULL DEFAULT 0`) и индекс `(status, priority DESC, created_at)`, по которому идёт claim |
 | `M261223000000WidenOutboxPayload` | только MySQL и MariaDB: расширяет `payload` с `TEXT` до `LONGTEXT` |
+| `M261225000000CompareOutboxKeysByBytes` | только MySQL и MariaDB: переводит `id`, `type` и `aggregate_id` в `VARBINARY`, чтобы они сравнивались побайтно |
 
 `down()` у `M260820000000AddOutboxClaimedAt` и `M261003000000AddOutboxPriority`
 работает только на MySQL и PostgreSQL — `yiisoft/db-sqlite` не умеет удалять
 колонку. `down()` у `M261223000000WidenOutboxPayload` оставляет колонку широкой:
 сужение могло бы обрезать сохранённые сообщения.
+
+`down()` у `M261225000000CompareOutboxKeysByBytes` оставляет двоичные колонки: под
+collation сообщения, отличающиеся только регистром, столкнулись бы на первичном
+ключе.
+
+#### Id, типы и id агрегатов сравниваются побайтно
+
+`Mail:7` и `mail:7` — два сообщения, `Order.Created` и `order.created` — два
+типа, `User:1` и `user:1` — два агрегата. PostgreSQL и SQLite всегда сравнивали
+так. В MySQL и MariaDB `VARCHAR` сравнивается по collation сервера, которая не
+различает регистр и диакритику, поэтому до
+`M261225000000CompareOutboxKeysByBytes` второй `save()` перезаписывал первое
+сообщение, захват одного типа выдавал другой, а `deleteByAggregate()` удалял
+сообщения чужого агрегата. Миграция переводит три колонки в `VARBINARY`; она
+перестраивает таблицу один раз (см. UPGRADE.md) и пропускает колонку, которая
+уже не `VARCHAR`.
 
 #### Приоритет сообщений
 
