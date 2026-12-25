@@ -166,7 +166,8 @@ $outbox->record(type: 'ab.exposure', payload: '{"experiment":"checkout"}');
 
 // worker — атомарно захватить пачку типов одного потребителя и обработать
 $claimed = $storage->claimReady(
-    readyThreshold: $policy->readyThreshold($clock->now()),   // RetryPolicy из ядра
+    now: $now = $clock->now(),                                 // stamps the claim
+    readyThresholds: $policy->readyThresholds($now),           // RetryPolicy из ядра
     maxAttempts: $policy->getMaxAttempts(),
     types: ['ab.exposure', 'ab.conversion'],
     limit: 1000,
@@ -178,8 +179,8 @@ $claimed = $storage->claimReady(
 | Метод | Назначение |
 |---|---|
 | `save(OutboxMessage)` | запись приложения: upsert по `id`. Заменяет строку вместе с её захватом |
-| `saveBatch(list<OutboxMessage>)` | один multi-row `INSERT`; это вызывает `Outbox::recordMany()`. Только новые строки — дубль id отвергает база |
-| `claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000)` | **то, что вызывает воркер.** Атомарно переводит до `limit` готовых строк из `Pending` в `Processing` и возвращает их с токеном захвата, сортировка `priority` DESC, затем `created_at` ASC |
+| `saveBatch(list<OutboxMessage>)` | один multi-row `INSERT`; это вызывает `Outbox::recordMany()`. Только новые строки: id, который уже сохранён или дважды есть в списке, бросает `DuplicateMessageException` ядра, и из батча не записывается ничего. Внутри вашей транзакции батч идёт под savepoint, поэтому транзакция остаётся рабочей — в том числе на PostgreSQL |
+| `claimReady(DateTimeImmutable $now, array $readyThresholds, int $maxAttempts, array $types = [], int $limit = 1000)` | **то, что вызывает воркер.** Атомарно переводит до `limit` готовых строк из `Pending` в `Processing` и возвращает их с токеном захвата, сортировка `priority` DESC, затем `created_at` ASC |
 | `findPending(array $types = [], int $limit = 1000)` | read-only список строк в статусе `Pending`, с необязательным фильтром по типу, тот же порядок |
 | `release(OutboxMessage): bool` | воркер возвращает захваченное сообщение в `Pending` с его попытками. Один `UPDATE` с условием; `false`, если захват потерян |
 | `markFailed(OutboxMessage): bool` | один `UPDATE` с условием в `Failed`; `false`, если захват потерян или строка уже `Published` или `Failed` |
@@ -211,7 +212,7 @@ $claimed = $storage->claimReady(
 ```sql
 AND (attempts >= :maxAttempts
      OR last_attempt_at IS NULL
-     OR last_attempt_at <= :readyThreshold)
+     OR last_attempt_at <= :thresholdForItsAttemptCount)
 ```
 
 `attempts >= :maxAttempts` — не оптимизация. Сообщение с исчерпанными попытками

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Rasuvaeff\Yii3OutboxDb;
 
 use Psr\Clock\ClockInterface;
+use Rasuvaeff\Outbox\DuplicateMessageException;
 use Rasuvaeff\Outbox\ManageableStorageInterface;
 use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxStats;
@@ -12,6 +13,7 @@ use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\Outbox\StorageInterface;
 use Rasuvaeff\Yii3OutboxDb\Exception\OutboxWriteOutsideTransactionException;
 use Yiisoft\Db\Connection\ConnectionInterface;
+use Yiisoft\Db\Exception\IntegrityException;
 use Yiisoft\Db\Query\Query;
 use Yiisoft\Db\Transaction\TransactionInterface;
 
@@ -54,12 +56,21 @@ use Yiisoft\Db\Transaction\TransactionInterface;
  */
 final readonly class DbOutboxStorage implements ManageableStorageInterface
 {
+    private const int MYSQL_DUPLICATE_ENTRY = 1062;
+
+    private const string PGSQL_UNIQUE_VIOLATION = '23505';
+
     private OutboxRowMapper $mapper;
 
     private string $table;
 
     /**
      * @param non-empty-string $table
+     * @param ?ClockInterface $clock unused since 3.2: a claim is stamped with
+     *                               the moment passed to
+     *                               {@see self::claimReady()}. Still accepted,
+     *                               so existing configuration keeps working;
+     *                               it goes away in the next major
      * @param bool $deletePublished delete an acknowledged row instead of keeping
      *                              it as `Published`: the table then holds only
      *                              `Pending`/`Processing`/`Failed` rows and needs
@@ -76,7 +87,7 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
     public function __construct(
         private ConnectionInterface $db,
         string $table = 'outbox',
-        private ?ClockInterface $clock = null,
+        ?ClockInterface $clock = null,
         private bool $deletePublished = false,
         private bool $requireTransaction = false,
         private bool $skipLocked = false,
@@ -127,12 +138,51 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         }
 
         $rows = [];
+        $ids = [];
 
         foreach ($messages as $message) {
+            // an id twice in the list: refused before anything is sent, with
+            // the id named — the database would only say that some row collided
+            if (isset($ids[$message->getId()])) {
+                throw new DuplicateMessageException($message->getId());
+            }
+
+            $ids[$message->getId()] = true;
             $rows[] = $this->toColumns(message: $message);
         }
 
-        $this->db->createCommand()->insertBatch(table: $this->table, rows: $rows)->execute();
+        try {
+            // A transaction of its own, or a savepoint inside the caller's:
+            // a large batch may go out as several statements, and a collision
+            // in a later one must take the earlier ones back. On PostgreSQL
+            // the savepoint is also what keeps the caller's transaction
+            // usable after the failed statement.
+            $this->db->transaction(function () use ($rows): void {
+                $this->db->createCommand()->insertBatch(table: $this->table, rows: $rows)->execute();
+            });
+        } catch (IntegrityException $failure) {
+            if ($this->isDuplicateKey($failure)) {
+                throw new DuplicateMessageException(previous: $failure);
+            }
+
+            throw $failure;
+        }
+    }
+
+    /**
+     * Whether the failure says "a row with this primary key is already there"
+     * and nothing else: an integrity violation is also a NOT NULL or a foreign
+     * key one.
+     */
+    private function isDuplicateKey(IntegrityException $failure): bool
+    {
+        $errorInfo = $failure->errorInfo ?? [];
+
+        return match ($this->db->getDriverName()) {
+            'mysql' => ($errorInfo[1] ?? null) === self::MYSQL_DUPLICATE_ENTRY,
+            'pgsql' => ($errorInfo[0] ?? null) === self::PGSQL_UNIQUE_VIOLATION,
+            default => str_contains($failure->getMessage(), 'UNIQUE constraint failed'),
+        };
     }
 
     #[\Override]
@@ -211,12 +261,16 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      */
     #[\Override]
     public function claimReady(
-        \DateTimeImmutable $readyThreshold,
+        \DateTimeImmutable $now,
+        array $readyThresholds,
         int $maxAttempts,
         array $types = [],
         int $limit = 1000,
     ): array {
-        $ready = [
+        $waitedLongEnough = $this->thresholdConditions($readyThresholds);
+        // With no thresholds nothing is held back for its delay, and every
+        // pending message qualifies: there is no condition to add.
+        $ready = $waitedLongEnough === [] ? null : [
             'or',
             // Not an optimisation: an exhausted message can only ever be
             // marked Failed, and the caller can only fail what this method
@@ -224,17 +278,23 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             // Pending forever, invisible to an alert watching Failed.
             ['>=', 'attempts', $maxAttempts],
             ['last_attempt_at' => null],
-            ['<=', 'last_attempt_at', $this->mapper->formatDateTime($readyThreshold)],
+            ...$waitedLongEnough,
         ];
+        // the moment the caller's clock shows, not one read here: the
+        // thresholds and the age of a claim are measured by one clock
+        $claimedAt = $this->mapper->formatDateTime($now);
 
-        return $this->db->transaction(function () use ($types, $limit, $ready): array {
+        return $this->db->transaction(function () use ($types, $limit, $ready, $claimedAt): array {
             $query = (new Query($this->db))
                 ->select('id')
                 ->from($this->table)
                 ->where(condition: ['status' => OutboxStatus::Pending->value])
-                ->andWhere($ready)
                 ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
                 ->limit($limit);
+
+            if ($ready !== null) {
+                $query->andWhere($ready);
+            }
 
             if ($types !== []) {
                 $query->andWhere(['type' => $types]);
@@ -260,7 +320,7 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
                 columns: [
                     'status' => OutboxStatus::Processing->value,
                     'claimed_by' => $token,
-                    'claimed_at' => $this->mapper->formatDateTime($this->now()),
+                    'claimed_at' => $claimedAt,
                 ],
                 condition: ['id' => $ids, 'status' => OutboxStatus::Pending->value],
             )->execute();
@@ -627,9 +687,40 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         return $this->db->getDriverName() === 'mysql' ? TransactionInterface::READ_COMMITTED : null;
     }
 
-    private function now(): \DateTimeImmutable
+    /**
+     * The conditions that say a message has waited out the delay after its
+     * last attempt, one per key of the map: the threshold of the highest key
+     * at or below a message's attempt count applies, and the lowest key covers
+     * every smaller count. Empty for an empty map.
+     *
+     * @param array<int, \DateTimeImmutable> $readyThresholds
+     *
+     * @return list<array<array-key, mixed>>
+     */
+    private function thresholdConditions(array $readyThresholds): array
     {
-        return $this->clock?->now() ?? new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+        ksort($readyThresholds);
+        $counts = array_keys($readyThresholds);
+        $last = \count($counts) - 1;
+        $conditions = [];
+
+        foreach ($counts as $index => $count) {
+            $condition = ['and'];
+
+            // the first segment has no lower bound, the last no upper one
+            if ($index > 0) {
+                $condition[] = ['>=', 'attempts', $count];
+            }
+
+            if ($index < $last) {
+                $condition[] = ['<', 'attempts', $counts[$index + 1]];
+            }
+
+            $condition[] = ['<=', 'last_attempt_at', $this->mapper->formatDateTime($readyThresholds[$count])];
+            $conditions[] = $condition;
+        }
+
+        return $conditions;
     }
 
     /**

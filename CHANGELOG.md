@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.2.0 — 2026-12-25
+
+See UPGRADE.md.
+
+- Needs `rasuvaeff/outbox` ^1.0. `claimReady()` takes the moment of the call and a map of thresholds per attempt count, and builds its readiness condition from the map.
+- The `clock` constructor argument is no longer used: a claim is stamped with the moment passed to `claimReady()`, so the thresholds and the age of a claim are measured by one clock. The argument is still accepted and goes away in 4.0.
+- `saveBatch()` refuses an id that is already stored, or twice in the list, with the core's `DuplicateMessageException` instead of `IntegrityException`, and records nothing of the batch. It runs in a transaction of its own or, inside yours, under a savepoint: a collision in a later statement of a large batch takes the earlier ones back, and on PostgreSQL the transaction stays usable.
+- The contract suite is `rasuvaeff/outbox-testing` ^0.3: 43 scenarios.
+
 ## 3.1.0 — 2026-12-25
 
 See UPGRADE.md.
