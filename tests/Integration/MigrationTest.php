@@ -145,7 +145,7 @@ final class MigrationTest
         $storage->save($message);
 
         Assert::count($storage->findPending(), 1);
-        Assert::count($storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000), 1);
+        Assert::count($storage->claimReady(new \DateTimeImmutable('now', new \DateTimeZone('UTC')), [], 1000), 1);
         Assert::count($storage->findStaleClaims(new \DateTimeImmutable('2099-01-01 00:00:00')), 1);
     }
 }

@@ -162,7 +162,8 @@ $outbox->record(type: 'ab.exposure', payload: '{"experiment":"checkout"}');
 
 // worker — atomically claim a batch of one consumer's types and process them
 $claimed = $storage->claimReady(
-    readyThreshold: $policy->readyThreshold($clock->now()),   // RetryPolicy from the core
+    now: $now = $clock->now(),                                 // stamps the claim
+    readyThresholds: $policy->readyThresholds($now),           // RetryPolicy from the core
     maxAttempts: $policy->getMaxAttempts(),
     types: ['ab.exposure', 'ab.conversion'],
     limit: 1000,
@@ -174,8 +175,8 @@ $claimed = $storage->claimReady(
 | Method | Purpose |
 |---|---|
 | `save(OutboxMessage)` | the application's write: upsert by `id`. Replaces the row together with whatever claim it carried |
-| `saveBatch(list<OutboxMessage>)` | one multi-row `INSERT`; what `Outbox::recordMany()` calls. New rows only — a duplicate id is the database's error |
-| `claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000)` | **what a worker calls.** Atomically flips up to `limit` ready `Pending` rows to `Processing` and returns them with a claim token, `priority` DESC then `created_at` ASC |
+| `saveBatch(list<OutboxMessage>)` | one multi-row `INSERT`; what `Outbox::recordMany()` calls. New rows only: an id already stored, or twice in the list, throws the core's `DuplicateMessageException` and nothing of the batch is recorded. Inside your transaction the batch runs under a savepoint, so the transaction stays usable — on PostgreSQL too |
+| `claimReady(DateTimeImmutable $now, array $readyThresholds, int $maxAttempts, array $types = [], int $limit = 1000)` | **what a worker calls.** Atomically flips up to `limit` ready `Pending` rows to `Processing` and returns them with a claim token, `priority` DESC then `created_at` ASC |
 | `findPending(array $types = [], int $limit = 1000)` | read-only listing of pending rows, optional type filter, same order |
 | `release(OutboxMessage): bool` | a worker returns a claimed message to `Pending` with its attempts. One guarded `UPDATE`; `false` when the claim is gone |
 | `markFailed(OutboxMessage): bool` | one guarded `UPDATE` to `Failed`; `false` when the claim is gone, or the row is already `Published` or `Failed` |
@@ -206,7 +207,7 @@ The extra condition is one clause:
 ```sql
 AND (attempts >= :maxAttempts
      OR last_attempt_at IS NULL
-     OR last_attempt_at <= :readyThreshold)
+     OR last_attempt_at <= :thresholdForItsAttemptCount)
 ```
 
 `attempts >= :maxAttempts` is not an optimisation. A message out of attempts can

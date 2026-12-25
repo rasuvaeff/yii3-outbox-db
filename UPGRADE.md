@@ -1,5 +1,37 @@
 # Upgrade guide
 
+## 3.x → 4.0
+
+Raise the core with the storage, in one update:
+
+```bash
+composer require rasuvaeff/outbox:^1.0 rasuvaeff/yii3-outbox-db:^4.0
+```
+
+No migration: the table is unchanged. `rasuvaeff/outbox` 1.0 has its own
+UPGRADE.md; what concerns this package:
+
+- **`claimReady()` follows the core's new signature.** If you call the storage
+  directly:
+
+  ```php
+  // before
+  $storage->claimReady($policy->readyThreshold($now), $policy->getMaxAttempts(), $types, $limit);
+
+  // after
+  $storage->claimReady($now, $policy->readyThresholds($now), $policy->getMaxAttempts(), $types, $limit);
+  ```
+
+  `Processor` does this for you.
+- **`DbOutboxStorage` has no `clock` argument.** A claim is stamped with the
+  `$now` given to `claimReady()`. Remove `clock:` from the constructor call;
+  if you pass arguments by position, `deletePublished` is now the third one.
+  The bundled `config/di.php` never passed a clock, so configuration built
+  from it needs no change.
+- **`saveBatch()` / `Outbox::recordMany()`** throw the core's
+  `DuplicateMessageException` for an id already stored or repeated in the
+  list, instead of `IntegrityException`, and record nothing of the batch.
+
 ## 3.0 → 3.1
 
 ### MySQL and MariaDB: compare ids, types and aggregate ids byte for byte

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Rasuvaeff\Yii3OutboxDb\Tests\Integration;
 
 use Psr\Clock\ClockInterface;
+use Rasuvaeff\Outbox\DuplicateMessageException;
 use Rasuvaeff\Outbox\OutboxMessage;
 use Rasuvaeff\Outbox\OutboxStatus;
 use Rasuvaeff\OutboxTesting\StorageContract;
@@ -25,6 +26,8 @@ use Yiisoft\Db\Mysql\Connection as MysqlConnection;
 use Yiisoft\Db\Mysql\Driver as MysqlDriver;
 use Yiisoft\Db\Pgsql\Connection as PgsqlConnection;
 use Yiisoft\Db\Pgsql\Driver as PgsqlDriver;
+use Yiisoft\Db\Profiler\ContextInterface;
+use Yiisoft\Db\Profiler\ProfilerInterface;
 use Yiisoft\Db\Query\Query;
 use Yiisoft\Test\Support\SimpleCache\MemorySimpleCache;
 
@@ -88,7 +91,7 @@ final class CrossDatabaseMigrationTest
             Assert::count($storage->findPending(), 3);
 
             // token claim, then a batch acknowledgement
-            $claimed = $storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), 3, limit: 2);
+            $claimed = $storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), [1 => new \DateTimeImmutable('2026-06-11 12:10:00')], 3, limit: 2);
             Assert::count($claimed, 2);
             Assert::same($claimed[0]->getStatus(), OutboxStatus::Processing);
             $storage->markPublishedBatch($claimed);
@@ -112,6 +115,7 @@ final class CrossDatabaseMigrationTest
             $this->skipLockedClaimsAroundAConcurrentLock($database, $db);
             $this->claimSurvivesACandidateChangedAfterItsSelect($database, $db);
             $this->priorityOrdersTheClaim($db);
+            $this->aCollidingBatchIsUndoneAloneInsideATransaction($db);
 
             $addPriority->down($builder);
             Assert::null($db->getTableSchema('outbox', true)?->getColumn('priority'));
@@ -160,7 +164,7 @@ final class CrossDatabaseMigrationTest
                 $factory = static function (ClockInterface $clock) use ($db, $deletePublished): DbOutboxStorage {
                     $db->createCommand()->delete('outbox')->execute();
 
-                    return new DbOutboxStorage(db: $db, clock: $clock, deletePublished: $deletePublished);
+                    return new DbOutboxStorage(db: $db, deletePublished: $deletePublished);
                 };
 
                 foreach ([...StorageContract::scenarios(), ...StorageContract::manageableScenarios()] as $scenario) {
@@ -173,7 +177,7 @@ final class CrossDatabaseMigrationTest
             $db->close();
         }
 
-        Assert::same($passed, 78);
+        Assert::same($passed, 86);
     }
 
     /**
@@ -202,7 +206,7 @@ final class CrossDatabaseMigrationTest
             Assert::same($held, ['locked']);
 
             $started = microtime(as_float: true);
-            $claimed = $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 10);
+            $claimed = $storage->claimReady(new \DateTimeImmutable('now', new \DateTimeZone('UTC')), [], 1000, limit: 10);
             $elapsed = microtime(as_float: true) - $started;
 
             Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['free-1', 'free-2']);
@@ -213,7 +217,7 @@ final class CrossDatabaseMigrationTest
             $other->close();
         }
 
-        $afterUnlock = $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 10);
+        $afterUnlock = $storage->claimReady(new \DateTimeImmutable('now', new \DateTimeZone('UTC')), [], 1000, limit: 10);
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $afterUnlock), ['locked']);
     }
 
@@ -223,9 +227,9 @@ final class CrossDatabaseMigrationTest
      * REPEATABLE READ MariaDB 11.6.2+ (`innodb_snapshot_isolation=ON`, the
      * default) fails that `UPDATE` with error 1020 "Record has changed since
      * last read"; the claim runs under READ COMMITTED so the
-     * `status = 'pending'` guard skips the row instead (#40). The clock is the
-     * seam: the claim reads it exactly once, after the select, to stamp
-     * `claimed_at`. MySQL and PostgreSQL pass either way — the regression is
+     * `status = 'pending'` guard skips the row instead (#40). A profiler is the
+     * seam: it sees the claim's UPDATE coming and lets the competitor in
+     * first. MySQL and PostgreSQL pass either way — the regression is
      * only observable on MariaDB.
      */
     private function claimSurvivesACandidateChangedAfterItsSelect(string $database, ConnectionInterface $db): void
@@ -236,33 +240,52 @@ final class CrossDatabaseMigrationTest
         $other->open();
 
         try {
-            $clock = new readonly class ($other) implements ClockInterface {
+            // fires once, right before the claim's UPDATE: by then the
+            // candidates have been selected
+            $competitor = new class ($other) implements ProfilerInterface {
+                public bool $fired = false;
+
                 public function __construct(
-                    private ConnectionInterface $other,
+                    private readonly ConnectionInterface $other,
                 ) {}
 
                 #[\Override]
-                public function now(): \DateTimeImmutable
+                public function begin(string $token, array|ContextInterface $context = []): void
                 {
+                    $sql = \is_array($context) ? $token : (string) ($context->asArray()['sql'] ?? $token);
+
+                    if ($this->fired || !str_starts_with(ltrim($sql), 'UPDATE')) {
+                        return;
+                    }
+
+                    $this->fired = true;
                     $this->other->createCommand()->update(
                         table: 'outbox',
                         columns: ['status' => OutboxStatus::Processing->value, 'claimed_by' => 'competitor'],
                         condition: ['id' => 'taken'],
                     )->execute();
-
-                    return new \DateTimeImmutable('2026-10-14 12:00:00');
                 }
+
+                #[\Override]
+                public function end(string $token, array|ContextInterface $context = []): void {}
             };
 
-            $storage = new DbOutboxStorage(db: $db, clock: $clock);
+            $storage = new DbOutboxStorage(db: $db);
             $storage->saveBatch([
                 $this->message('taken', '2026-10-14 11:00:00'),
                 $this->message('left-1', '2026-10-14 11:00:01'),
                 $this->message('left-2', '2026-10-14 11:00:02'),
             ]);
 
-            $claimed = $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 10);
+            $db->setProfiler($competitor);
 
+            try {
+                $claimed = $storage->claimReady(new \DateTimeImmutable('2026-10-14 12:00:00'), [], 1000, limit: 10);
+            } finally {
+                $db->setProfiler(null);
+            }
+
+            Assert::true($competitor->fired);
             Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['left-1', 'left-2']);
             Assert::same((new Query($db))->select('claimed_by')->from('outbox')->where(['id' => 'taken'])->scalar(), 'competitor');
         } finally {
@@ -287,7 +310,7 @@ final class CrossDatabaseMigrationTest
             $this->message('p-bulk-new', '2026-10-03 10:00:03'),
         ]);
 
-        $claimed = $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 3);
+        $claimed = $storage->claimReady(new \DateTimeImmutable('now', new \DateTimeZone('UTC')), [], 1000, limit: 3);
 
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $claimed), ['p-urgent-old', 'p-urgent-new', 'p-bulk-old']);
         Assert::same($storage->getById('p-urgent-old')?->getPriority(), 10);
@@ -320,6 +343,40 @@ final class CrossDatabaseMigrationTest
         $storage = new DbOutboxStorage(db: $db);
         $storage->save($this->message('long', '2026-06-11 12:00:00', payload: $payload));
         Assert::true($storage->getById('long')?->getPayload() === $payload);
+        $db->createCommand()->delete('outbox')->execute();
+    }
+
+    /**
+     * A batch that collides inside the caller's transaction is taken back
+     * through a savepoint: what the caller wrote before stays, the caller gets
+     * the core's exception, and the transaction goes on — on PostgreSQL, where
+     * a failed statement would otherwise abort it, as well. Leaves the table
+     * empty.
+     */
+    private function aCollidingBatchIsUndoneAloneInsideATransaction(ConnectionInterface $db): void
+    {
+        $db->createCommand()->delete('outbox')->execute();
+        $storage = new DbOutboxStorage(db: $db);
+        $thrown = null;
+
+        $db->transaction(function () use ($storage, &$thrown): void {
+            $storage->save($this->message('before', '2026-06-11 12:00:00'));
+
+            try {
+                $storage->saveBatch([
+                    $this->message('new', '2026-06-11 12:00:01'),
+                    $this->message('before', '2026-06-11 12:00:02'),
+                ]);
+            } catch (DuplicateMessageException $e) {
+                $thrown = $e;
+            }
+
+            $storage->save($this->message('after', '2026-06-11 12:00:03'));
+        });
+
+        Assert::notNull($thrown);
+        Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $storage->findPending()), ['before', 'after']);
+
         $db->createCommand()->delete('outbox')->execute();
     }
 
@@ -381,9 +438,9 @@ final class CrossDatabaseMigrationTest
         Assert::same($storage->stats()->pending, 2);
         Assert::same($storage->getById('Mail:7')?->getPayload(), 'first');
         Assert::same($storage->deleteByAggregate(['user:1']), 1);
-        $claimed = $storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), 3, types: ['order.created'], limit: 5);
+        $claimed = $storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), [1 => new \DateTimeImmutable('2026-06-11 12:10:00')], 3, types: ['order.created'], limit: 5);
         Assert::same($claimed, []);
-        Assert::same(\count($storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), 3, types: ['Order.Created'], limit: 5)), 1);
+        Assert::same(\count($storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), [1 => new \DateTimeImmutable('2026-06-11 12:10:00')], 3, types: ['Order.Created'], limit: 5)), 1);
 
         $db->createCommand()->delete('outbox')->execute();
     }

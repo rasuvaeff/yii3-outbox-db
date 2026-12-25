@@ -61,7 +61,7 @@ final class OutboxCommandsTest
                 claimed_at      VARCHAR(30)
             )
         ')->execute();
-        $this->storage = new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable(self::NOW)));
+        $this->storage = new DbOutboxStorage(db: $this->db);
     }
 
     #[AfterTest]
@@ -178,8 +178,8 @@ final class OutboxCommandsTest
         $this->save('stale', OutboxStatus::Pending, '2026-06-11 10:00:00');
         $this->save('fresh', OutboxStatus::Pending, '2026-06-11 10:00:00');
         // claimed at 11:00 and 11:55 respectively
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:00:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 1);
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:55:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 1);
+        $this->storage->claimReady(new \DateTimeImmutable('2026-06-11 11:00:00'), [], 1000, limit: 1);
+        $this->storage->claimReady(new \DateTimeImmutable('2026-06-11 11:55:00'), [], 1000, limit: 1);
         $tester = $this->releaseStale();
 
         Assert::same($tester->execute(['--claimed-before' => '30m']), Command::SUCCESS);
@@ -193,8 +193,8 @@ final class OutboxCommandsTest
     {
         $this->save('a', OutboxStatus::Pending, '2026-06-11 10:00:00');
         $this->save('b', OutboxStatus::Pending, '2026-06-11 10:00:00');
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:44:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 1);
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:46:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000, limit: 1);
+        $this->storage->claimReady(new \DateTimeImmutable('2026-06-11 11:44:00'), [], 1000, limit: 1);
+        $this->storage->claimReady(new \DateTimeImmutable('2026-06-11 11:46:00'), [], 1000, limit: 1);
         $tester = $this->releaseStale();
 
         $tester->execute([]);
@@ -208,7 +208,7 @@ final class OutboxCommandsTest
     {
         $this->save('a', OutboxStatus::Pending, '2026-06-11 10:00:00');
         $this->save('b', OutboxStatus::Pending, '2026-06-11 10:01:00');
-        (new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable('2026-06-11 11:00:00'))))->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000);
+        $this->storage->claimReady(new \DateTimeImmutable('2026-06-11 11:00:00'), [], 1000);
         $tester = $this->releaseStale();
 
         $tester->execute(['--limit' => '1']);
@@ -241,7 +241,7 @@ final class OutboxCommandsTest
     {
         $this->save('a', OutboxStatus::Pending, '2026-06-11 10:00:00');
         // claimed "now" by the storage's own frozen clock, which is years ago
-        $this->storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000);
+        $this->storage->claimReady(new \DateTimeImmutable(self::NOW), [], 1000);
         $tester = new CommandTester(new ReleaseStaleOutboxClaimsCommand($this->storage));
 
         Assert::same($tester->execute(['--claimed-before' => '1m']), Command::SUCCESS);

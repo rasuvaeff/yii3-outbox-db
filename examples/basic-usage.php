@@ -44,7 +44,7 @@ $builder = new MigrationBuilder(db: $db, informer: new NullMigrationInformer());
 (new M261223000000WidenOutboxPayload())->up($builder);
 (new M261225000000CompareOutboxKeysByBytes())->up($builder);
 
-$storage = new DbOutboxStorage(db: $db, clock: $clock);
+$storage = new DbOutboxStorage(db: $db);
 $outbox = new Outbox(storage: $storage, clock: $clock);
 
 echo "1. Record two events durably:\n";
@@ -69,7 +69,7 @@ echo '   pending order.created: ' . count($storage->findPending(types: ['order.c
 
 echo "5. A worker dies right after claiming — recovery puts the row back:\n";
 $policy = new RetryPolicy(maxAttempts: 3, delaySeconds: 60);
-$stuck = $storage->claimReady($policy->readyThreshold($clock->now()), $policy->getMaxAttempts(), ['order.created']);
+$stuck = $storage->claimReady($clock->now(), $policy->readyThresholds($clock->now()), $policy->getMaxAttempts(), ['order.created']);
 
 // Fifteen minutes later the claim is clearly abandoned: in a real worker the
 // threshold is `$clock->now()->modify('-15 minutes')`, computed at recovery
@@ -102,11 +102,12 @@ $ids = static fn (array $messages): string => implode(
 );
 
 echo '   pending: ' . $ids($storage->findPending(types: ['order.created'])) . "\n";
-echo '   ready threshold: ' . $policy->readyThreshold($clock->now())->format('Y-m-d H:i:s')
+echo '   ready threshold: ' . $policy->readyThresholds($clock->now())[1]->format('Y-m-d H:i:s')
     . " (last attempt was 11:59:30)\n";
 
 $claimed = $storage->claimReady(
-    $policy->readyThreshold($clock->now()),
+    $clock->now(),
+    $policy->readyThresholds($clock->now()),
     $policy->getMaxAttempts(),
     ['order.created'],
 );

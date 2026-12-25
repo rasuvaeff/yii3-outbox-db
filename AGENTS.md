@@ -216,6 +216,20 @@ make release-check
   `database-integration` can observe the regression — MySQL 8.4 and
   PostgreSQL pass without the fix. A new select-then-update transaction takes
   the same level.
+- **The storage has no use for a clock** (outbox 1.0). `claimReady()` stamps
+  the claim with the `$now` it is given and builds the readiness condition
+  from the map of thresholds (`thresholdConditions()`: one `attempts` range
+  per key, the first without a lower bound, the last without an upper one; no
+  condition at all for an empty map). The `clock` constructor argument was
+  removed in 4.0 — do not bring a clock back: the contract suite hands the
+  factory one that is wrong on purpose.
+- **`saveBatch()` runs in `$db->transaction()`**, which is a savepoint inside
+  the caller's transaction: `insertBatch()` may split a large batch into
+  several statements, and a collision in a later one has to take the earlier
+  ones back. A collision on the id becomes the core's
+  `DuplicateMessageException` (`isDuplicateKey()` reads the driver's own
+  code: MySQL 1062, PostgreSQL 23505, SQLite by its message); any other
+  `IntegrityException` is passed on.
 - **Keys compare byte for byte on every engine.** On MySQL and MariaDB that is
   what `M261225000000CompareOutboxKeysByBytes` is for: a `VARCHAR` there compares by
   the server's collation, so ids, types and aggregate ids that differ only in

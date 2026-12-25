@@ -23,8 +23,10 @@ composer require rasuvaeff/yii3-outbox-db
   no longer matches (claim released as stale, taken over, row deleted or
   recorded again). `markPublished()` ignores it on purpose.
 - `saveBatch(list<OutboxMessage>)`: one multi-row INSERT (what
-  `Outbox::recordMany()` calls). New rows only — no upsert; a duplicate id is
-  the database's integrity error.
+  `Outbox::recordMany()` calls). New rows only — no upsert; an id already
+  stored, or twice in the list, throws `Rasuvaeff\Outbox\DuplicateMessageException`
+  and nothing of the batch is recorded (a nested transaction/savepoint, so the
+  caller's transaction stays usable).
 - `findFailed(types = [], limit = 1000)` / `requeue(OutboxMessage): bool`:
   `Failed` rows `created_at` ASC; one `UPDATE ... WHERE id = ? AND status =
   'failed'` setting Pending/attempts 0/last_attempt_at NULL/claim cleared —
@@ -56,12 +58,13 @@ composer require rasuvaeff/yii3-outbox-db
   `ManageableStorageInterface`.
 - `save()` upserts by `OutboxMessage::getId()` — the durable identity and the
   at-least-once dedup anchor; never regenerate it.
-- `claimReady(DateTimeImmutable $readyThreshold, int $maxAttempts, array $types = [], int $limit = 1000)`:
+- `claimReady(DateTimeImmutable $now, array $readyThresholds, int $maxAttempts, array $types = [], int $limit = 1000)`:
   **what workers must use**, and what `Processor` calls. In one transaction:
   flips up to `$limit` ready `Pending` rows to `Processing` with a random
   `claimed_by` token and returns exactly those rows carrying the token.
   Concurrent workers never get the same message. Ready means
-  `attempts >= :maxAttempts OR last_attempt_at IS NULL OR last_attempt_at <= :readyThreshold`,
+  `attempts >= :maxAttempts OR last_attempt_at IS NULL OR last_attempt_at <= the threshold for its attempt count`
+  (`$readyThresholds` from `RetryPolicy::readyThresholds($now)`; `claimed_at` is `$now`),
   so a message still in backoff is never taken and never written back.
   The `attempts >= :maxAttempts` disjunct is mandatory: an exhausted message
   can only be marked `Failed`, and only if the claim returned it. Every claimed
@@ -112,8 +115,8 @@ composer require rasuvaeff/yii3-outbox-db
   (`VARCHAR` → `VARBINARY`, one table rebuild); before it a collation made them
   one — `save()` overwrote, the type filter and `deleteByAggregate()` matched
   the other spelling.
-- `DbOutboxStorage` takes an optional `Psr\Clock\ClockInterface` (used for
-  `claimed_at`); without one it reads the system clock in UTC.
+- `DbOutboxStorage` has no clock (the `clock` constructor argument is gone in
+  4.0): a claim is stamped with the `$now` passed to `claimReady()`.
 - Datetimes stored as `Y-m-d H:i:s` UTC strings.
 - Corrupt rows → `InvalidOutboxRowException` (never silently coerced).
 - Core `rasuvaeff/outbox` ships no config; this backend (or the app) is the
@@ -133,8 +136,7 @@ $storage = new DbOutboxStorage(db: $connection, table: 'outbox', deletePublished
 $outbox = new Outbox(storage: $storage, clock: $clock);
 $outbox->record(type: 'ab.exposure', payload: '{"experiment":"checkout"}');
 
-$claimed = $storage->claim(types: ['ab.exposure'], limit: 1000);  // workers
-$ready   = $storage->claimReady($policy->readyThreshold($now), 3, ['ab.exposure']); // what Processor uses
+$ready   = $storage->claimReady($now, $policy->readyThresholds($now), 3, ['ab.exposure']); // what workers and Processor use
 $pending = $storage->findPending(types: ['ab.exposure'], limit: 1000); // read-only
 $storage->markPublished($message);
 $storage->markPublishedBatch($claimed);   // one statement; DELETE with deletePublished: true

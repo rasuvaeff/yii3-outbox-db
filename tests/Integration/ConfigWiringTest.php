@@ -123,7 +123,7 @@ final class ConfigWiringTest
         // the only observable effect on SQLite: the FOR clause is rejected
         Expect::exception(NotSupportedException::class);
 
-        $storage->claimReady(new \DateTimeImmutable('2100-01-01 00:00:00'), 1000);
+        $storage->claimReady(new \DateTimeImmutable('now', new \DateTimeZone('UTC')), [], 1000);
     }
 
     public function paramsRegisterTheThreeConsoleCommands(): void
