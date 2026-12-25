@@ -61,7 +61,7 @@ final class OutboxCommandsTest
                 claimed_at      VARCHAR(30)
             )
         ')->execute();
-        $this->storage = new DbOutboxStorage(db: $this->db, clock: new StaticClock(new \DateTimeImmutable(self::NOW)));
+        $this->storage = new DbOutboxStorage(db: $this->db);
     }
 
     #[AfterTest]

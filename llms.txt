@@ -115,8 +115,8 @@ composer require rasuvaeff/yii3-outbox-db
   (`VARCHAR` → `VARBINARY`, one table rebuild); before it a collation made them
   one — `save()` overwrote, the type filter and `deleteByAggregate()` matched
   the other spelling.
-- The `clock` constructor argument of `DbOutboxStorage` is unused since 3.2
-  (still accepted): a claim is stamped with the `$now` passed to `claimReady()`.
+- `DbOutboxStorage` has no clock (the `clock` constructor argument is gone in
+  4.0): a claim is stamped with the `$now` passed to `claimReady()`.
 - Datetimes stored as `Y-m-d H:i:s` UTC strings.
 - Corrupt rows → `InvalidOutboxRowException` (never silently coerced).
 - Core `rasuvaeff/outbox` ships no config; this backend (or the app) is the

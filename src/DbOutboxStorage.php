@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3OutboxDb;
 
-use Psr\Clock\ClockInterface;
 use Rasuvaeff\Outbox\DuplicateMessageException;
 use Rasuvaeff\Outbox\ManageableStorageInterface;
 use Rasuvaeff\Outbox\OutboxMessage;
@@ -66,11 +65,6 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
 
     /**
      * @param non-empty-string $table
-     * @param ?ClockInterface $clock unused since 3.2: a claim is stamped with
-     *                               the moment passed to
-     *                               {@see self::claimReady()}. Still accepted,
-     *                               so existing configuration keeps working;
-     *                               it goes away in the next major
      * @param bool $deletePublished delete an acknowledged row instead of keeping
      *                              it as `Published`: the table then holds only
      *                              `Pending`/`Processing`/`Failed` rows and needs
@@ -87,7 +81,6 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
     public function __construct(
         private ConnectionInterface $db,
         string $table = 'outbox',
-        ?ClockInterface $clock = null,
         private bool $deletePublished = false,
         private bool $requireTransaction = false,
         private bool $skipLocked = false,

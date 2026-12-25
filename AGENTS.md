@@ -220,9 +220,9 @@ make release-check
   the claim with the `$now` it is given and builds the readiness condition
   from the map of thresholds (`thresholdConditions()`: one `attempts` range
   per key, the first without a lower bound, the last without an upper one; no
-  condition at all for an empty map). The `clock` constructor argument is
-  accepted and ignored until 4.0 — do not start reading it again: the contract
-  suite hands the storage a clock that is wrong on purpose.
+  condition at all for an empty map). The `clock` constructor argument was
+  removed in 4.0 — do not bring a clock back: the contract suite hands the
+  factory one that is wrong on purpose.
 - **`saveBatch()` runs in `$db->transaction()`**, which is a savepoint inside
   the caller's transaction: `insertBatch()` may split a large batch into
   several statements, and a collision in a later one has to take the earlier

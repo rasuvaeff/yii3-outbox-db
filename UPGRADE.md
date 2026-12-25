@@ -1,22 +1,33 @@
 # Upgrade guide
 
-## 3.1 → 3.2
+## 3.x → 4.0
 
 Raise the core with the storage, in one update:
 
 ```bash
-composer require rasuvaeff/outbox:^1.0 rasuvaeff/yii3-outbox-db:^3.2
+composer require rasuvaeff/outbox:^1.0 rasuvaeff/yii3-outbox-db:^4.0
 ```
 
-No migration. `rasuvaeff/outbox` 1.0 has its own UPGRADE.md; what concerns
-this package:
+No migration: the table is unchanged. `rasuvaeff/outbox` 1.0 has its own
+UPGRADE.md; what concerns this package:
 
-- **`claimReady()`** follows the core: `claimReady($now, $policy->readyThresholds($now), $policy->getMaxAttempts(), $types, $limit)`.
-  `Processor` calls it for you.
-- **The `clock` argument of `DbOutboxStorage` is no longer used.** A claim is
-  stamped with the `$now` given to `claimReady()`. The argument is still
-  accepted, so configuration keeps working; drop it when convenient, it goes
-  away in 4.0.
+- **`claimReady()` follows the core's new signature.** If you call the storage
+  directly:
+
+  ```php
+  // before
+  $storage->claimReady($policy->readyThreshold($now), $policy->getMaxAttempts(), $types, $limit);
+
+  // after
+  $storage->claimReady($now, $policy->readyThresholds($now), $policy->getMaxAttempts(), $types, $limit);
+  ```
+
+  `Processor` does this for you.
+- **`DbOutboxStorage` has no `clock` argument.** A claim is stamped with the
+  `$now` given to `claimReady()`. Remove `clock:` from the constructor call;
+  if you pass arguments by position, `deletePublished` is now the third one.
+  The bundled `config/di.php` never passed a clock, so configuration built
+  from it needs no change.
 - **`saveBatch()` / `Outbox::recordMany()`** throw the core's
   `DuplicateMessageException` for an id already stored or repeated in the
   list, instead of `IntegrityException`, and record nothing of the batch.

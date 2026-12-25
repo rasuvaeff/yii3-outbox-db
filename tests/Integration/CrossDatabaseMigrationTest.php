@@ -164,7 +164,7 @@ final class CrossDatabaseMigrationTest
                 $factory = static function (ClockInterface $clock) use ($db, $deletePublished): DbOutboxStorage {
                     $db->createCommand()->delete('outbox')->execute();
 
-                    return new DbOutboxStorage(db: $db, clock: $clock, deletePublished: $deletePublished);
+                    return new DbOutboxStorage(db: $db, deletePublished: $deletePublished);
                 };
 
                 foreach ([...StorageContract::scenarios(), ...StorageContract::manageableScenarios()] as $scenario) {

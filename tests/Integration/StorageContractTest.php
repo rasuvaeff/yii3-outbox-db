@@ -42,7 +42,6 @@ final class StorageContractTest
     {
         $scenario->run(fn(ClockInterface $clock): DbOutboxStorage => new DbOutboxStorage(
             db: $this->migratedDatabase(),
-            clock: $clock,
             deletePublished: $deletePublished,
         ));
     }
