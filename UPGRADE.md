@@ -1,5 +1,31 @@
 # Upgrade guide
 
+## 3.0 → 3.1
+
+### MySQL and MariaDB: compare ids, types and aggregate ids byte for byte
+
+```bash
+./yii migrate:up
+```
+
+`M261225000000CompareOutboxKeysByBytes` turns `id`, `type` and `aggregate_id` from
+`VARCHAR` into `VARBINARY`. It does nothing on PostgreSQL and SQLite, nor to a
+column that is no longer a `VARCHAR`. The order against the code deploy does
+not matter: the storage code is the same.
+
+All three columns change in one `ALTER TABLE`, which rebuilds the table and its
+primary key and blocks writes until it is done, and `Outbox::record()` writes
+inside your business transactions. Purge published messages first, then run it
+at a quiet time.
+
+What changes for the application: values that differ only in case or accents
+stop being the same. If your code relied on that — recording `Order.Created`
+and claiming `order.created` — make the spelling match before migrating. Rows
+already overwritten by a collision cannot be recovered.
+
+Clients that show a `VARBINARY` as hex (some GUI tools) will show these columns
+that way; the values are the same bytes.
+
 ## 2.7 → 3.0
 
 No migration: the table is unchanged. Old and new workers can share it during a

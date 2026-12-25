@@ -107,6 +107,11 @@ composer require rasuvaeff/yii3-outbox-db
   the limit is 65,535 bytes: MySQL fails the insert and the business transaction
   with it; MariaDB's `save()` silently stores the length modulo 65,536, strict
   mode included. The migration skips a column already widened by hand.
+- `id`, `type`, `aggregate_id` compare byte for byte: `Mail:7` and `mail:7` are
+  two messages. On MySQL/MariaDB that needs `M261225000000CompareOutboxKeysByBytes`
+  (`VARCHAR` → `VARBINARY`, one table rebuild); before it a collation made them
+  one — `save()` overwrote, the type filter and `deleteByAggregate()` matched
+  the other spelling.
 - `DbOutboxStorage` takes an optional `Psr\Clock\ClockInterface` (used for
   `claimed_at`); without one it reads the system clock in UTC.
 - Datetimes stored as `Y-m-d H:i:s` UTC strings.
@@ -148,7 +153,8 @@ $guarded = new DbOutboxStorage(db: $connection, requireTransaction: true); // de
 Classes: `Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable`,
 then `Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt`,
 then `Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority`,
-then `Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload`
+then `Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload`,
+then `Rasuvaeff\Yii3OutboxDb\Migration\M261225000000CompareOutboxKeysByBytes`
 (namespaced since 2.0). Register BY NAMESPACE:
 
 ```php

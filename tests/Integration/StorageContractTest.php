@@ -13,6 +13,7 @@ use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload;
+use Rasuvaeff\Yii3OutboxDb\Migration\M261225000000CompareOutboxKeysByBytes;
 use Rasuvaeff\Yii3OutboxDb\OutboxTableName;
 use Testo\Assert\ExpectNoAssertions;
 use Testo\Codecov\Covers;
@@ -70,6 +71,7 @@ final class StorageContractTest
         (new M260820000000AddOutboxClaimedAt($table))->up($builder);
         (new M261003000000AddOutboxPriority($table))->up($builder);
         (new M261223000000WidenOutboxPayload($table))->up($builder);
+        (new M261225000000CompareOutboxKeysByBytes($table))->up($builder);
 
         return $db;
     }

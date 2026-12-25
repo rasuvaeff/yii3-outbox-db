@@ -13,6 +13,7 @@ use Rasuvaeff\Yii3OutboxDb\Migration\M260611000000CreateOutboxTable;
 use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload;
+use Rasuvaeff\Yii3OutboxDb\Migration\M261225000000CompareOutboxKeysByBytes;
 use Testo\Assert;
 use Testo\Codecov\CoversNothing;
 use Testo\Test;
@@ -65,6 +66,7 @@ final class CrossDatabaseMigrationTest
             $addClaimedAt->up($builder);
             $addPriority->up($builder);
             $this->payloadIsWidenedOnceAndNeverNarrowed($database, $db, $builder);
+            $this->keysCompareByBytesAfterTheMigration($database, $db, $builder);
 
             $schema = $db->getTableSchema('outbox', true);
             Assert::notNull($schema);
@@ -152,6 +154,7 @@ final class CrossDatabaseMigrationTest
             (new M260820000000AddOutboxClaimedAt())->up($builder);
             (new M261003000000AddOutboxPriority())->up($builder);
             (new M261223000000WidenOutboxPayload())->up($builder);
+            (new M261225000000CompareOutboxKeysByBytes())->up($builder);
 
             foreach ([false, true] as $deletePublished) {
                 $factory = static function (ClockInterface $clock) use ($db, $deletePublished): DbOutboxStorage {
@@ -170,7 +173,7 @@ final class CrossDatabaseMigrationTest
             $db->close();
         }
 
-        Assert::same($passed, 72);
+        Assert::same($passed, 78);
     }
 
     /**
@@ -317,6 +320,71 @@ final class CrossDatabaseMigrationTest
         $storage = new DbOutboxStorage(db: $db);
         $storage->save($this->message('long', '2026-06-11 12:00:00', payload: $payload));
         Assert::true($storage->getById('long')?->getPayload() === $payload);
+        $db->createCommand()->delete('outbox')->execute();
+    }
+
+    /**
+     * On MySQL and MariaDB a `VARCHAR` compares by the server's collation, so
+     * ids, types and aggregate ids that differ only in case were the same
+     * (#53). The migration is applied to a table that already holds rows, a
+     * second run changes nothing, and a column changed by hand is left alone.
+     * Leaves the table empty with the columns changed.
+     */
+    private function keysCompareByBytesAfterTheMigration(string $database, ConnectionInterface $db, MigrationBuilder $builder): void
+    {
+        $migration = new M261225000000CompareOutboxKeysByBytes();
+        $storage = new DbOutboxStorage(db: $db);
+        $types = static fn(): array => array_map(
+            static fn(string $column): ?string => $db->getTableSchema('outbox', true)?->getColumn($column)?->getDbType(),
+            ['id', 'type', 'aggregate_id'],
+        );
+        $message = static fn(string $id, string $type, ?string $aggregateId, string $payload): OutboxMessage => new OutboxMessage(
+            id: $id,
+            type: $type,
+            payload: $payload,
+            status: OutboxStatus::Pending,
+            createdAt: new \DateTimeImmutable('2026-06-11 12:00:00'),
+            aggregateId: $aggregateId,
+        );
+
+        $storage->save($message('Mail:7', 'Order.Created', 'User:1', 'first'));
+
+        if ($database !== 'pgsql') {
+            // before: the second message overwrites the first
+            $storage->save($message('mail:7', 'order.created', 'user:1', 'second'));
+            Assert::same($storage->stats()->pending, 1);
+            Assert::same($storage->getById('Mail:7')?->getPayload(), 'second');
+
+            $db->createCommand('ALTER TABLE outbox MODIFY type varbinary(100) NOT NULL')->execute();
+        }
+
+        $migration->up($builder);
+        $migration->up($builder);
+        $migration->down($builder);
+
+        Assert::same($types(), $database === 'pgsql' ? ['varchar', 'varchar', 'varchar'] : ['varbinary', 'varbinary', 'varbinary']);
+        Assert::same($db->getTableSchema('outbox', true)?->getColumn('type')?->getSize(), $database === 'pgsql' ? 255 : 100);
+        Assert::same($db->getTableSchema('outbox', true)?->getPrimaryKey(), ['id']);
+        Assert::true($db->getTableSchema('outbox', true)?->getColumn('aggregate_id')?->isNotNull() === false);
+        // the row written before the change is still there, and only under the id it has
+        Assert::notNull($storage->getById('Mail:7'));
+        Assert::null($storage->getById('mail:7'));
+
+        $db->createCommand()->delete('outbox')->execute();
+
+        if ($database !== 'pgsql') {
+            $db->createCommand('ALTER TABLE outbox MODIFY type varbinary(255) NOT NULL')->execute();
+        }
+
+        $storage->save($message('Mail:7', 'Order.Created', 'User:1', 'first'));
+        $storage->save($message('mail:7', 'order.created', 'user:1', 'second'));
+        Assert::same($storage->stats()->pending, 2);
+        Assert::same($storage->getById('Mail:7')?->getPayload(), 'first');
+        Assert::same($storage->deleteByAggregate(['user:1']), 1);
+        $claimed = $storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), 3, types: ['order.created'], limit: 5);
+        Assert::same($claimed, []);
+        Assert::same(\count($storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), 3, types: ['Order.Created'], limit: 5)), 1);
+
         $db->createCommand()->delete('outbox')->execute();
     }
 
