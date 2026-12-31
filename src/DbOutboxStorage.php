@@ -174,7 +174,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         return match ($this->db->getDriverName()) {
             'mysql' => ($errorInfo[1] ?? null) === self::MYSQL_DUPLICATE_ENTRY,
             'pgsql' => ($errorInfo[0] ?? null) === self::PGSQL_UNIQUE_VIOLATION,
-            default => str_contains($failure->getMessage(), 'UNIQUE constraint failed'),
+            // not the message: yiisoft/db appends the SQL to it, payload included
+            default => str_contains((string) ($errorInfo[2] ?? ''), 'UNIQUE constraint failed'),
         };
     }
 
