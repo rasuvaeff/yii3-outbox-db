@@ -207,6 +207,11 @@ make release-check
   worker mid-delivery. Neither can be reproduced in the SQLite suite — SQLite
   serialises the interleaving away — so the mutants survive honestly rather than
   being killed by a test that proves nothing.
+- **Every string that comes from the caller passes `refuseNul()`**, in a `WHERE`
+  as well as in a row: libpq cuts a parameter at a NUL byte, and
+  `deleteByAggregate(["user\0x"])` deleted the messages of `user`. An insert or
+  an upsert passes its row count to `refuseLost()`: yiisoft/db ignores a `false`
+  from `PDOStatement::execute()` (pdo_pgsql with emulated prepares).
 - **Select-then-update transactions run `READ COMMITTED` on the MySQL driver**
   (`selectThenUpdateIsolation()`: `claimReady()`, `releaseStaleClaims()`).
   Under REPEATABLE READ, MariaDB 11.6.2+ (`innodb_snapshot_isolation=ON` by

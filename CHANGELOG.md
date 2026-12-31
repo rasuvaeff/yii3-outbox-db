@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.0.2 — 2026-12-31
+
+- **Fixed:** on PostgreSQL a value with a NUL byte was cut at the byte without an error: a payload lost its end, two ids became one row, `deleteByAggregate()` could delete the messages of another aggregate. Such a value is refused with `InvalidArgumentException` before anything is sent. Encode binary payloads (#59).
+- **Fixed:** with emulated prepares on PostgreSQL `save()` and `saveBatch()` returned normally although the driver had refused the statement and nothing was stored. That is a `RuntimeException` now (#59).
+- **Fixed:** `claimReady()` answered with an empty list while messages were ready: when another worker took every row it had chosen, and with `skipLocked` on MySQL and MariaDB when another worker held all matching rows. It chooses again, up to 100 times, and looks again without the lock. Inside the caller's transaction it is five times and no second look, see README (#59).
+- The documentation of `releaseStaleClaims()` no longer says that the retry policy caps how often a message comes back, and README shows how to take out a message that kills its worker.
+
 ## 4.0.1 — 2026-12-31
 
 - **Fixed:** on SQLite a message saved while the database was locked ended in `DuplicateMessageException` when its payload had the text `UNIQUE constraint failed`. Only the answer of the driver is looked at now (#57).

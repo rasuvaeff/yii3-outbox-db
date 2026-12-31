@@ -40,7 +40,8 @@ use Yiisoft\Db\Transaction\TransactionInterface;
  *
  * With `skipLocked: true` the claim selects its candidate ids with
  * `FOR UPDATE SKIP LOCKED`, so two workers claiming at once take disjoint rows
- * without one waiting on the other's row locks. MySQL 8+ and PostgreSQL 9.5+
+ * without one waiting on the other's row locks. Only a claim that found every
+ * ready row locked looks again without it, and waits. MySQL 8+ and PostgreSQL 9.5+
  * only: SQLite has no `FOR` clause and rejects the claim at query time.
  *
  * With `requireTransaction: true` {@see self::save()} and
@@ -55,6 +56,15 @@ use Yiisoft\Db\Transaction\TransactionInterface;
  */
 final readonly class DbOutboxStorage implements ManageableStorageInterface
 {
+    /**
+     * How many times {@see self::claimReady()} chooses candidates before it
+     * gives up on a queue where rivals take every one of them first.
+     */
+    private const int CLAIM_ROUNDS = 100;
+
+    /** The same inside the caller's transaction, where the snapshot may stand still. */
+    private const int CLAIM_ROUNDS_IN_A_TRANSACTION = 5;
+
     private const int MYSQL_DUPLICATE_ENTRY = 1062;
 
     private const string PGSQL_UNIQUE_VIOLATION = '23505';
@@ -105,10 +115,10 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             ));
         }
 
-        $this->db->createCommand()->upsert(
+        $this->refuseLost($this->db->createCommand()->upsert(
             table: $this->table,
             insertColumns: $this->toColumns(message: $message),
-        )->execute();
+        )->execute());
     }
 
     /**
@@ -151,7 +161,7 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             // the savepoint is also what keeps the caller's transaction
             // usable after the failed statement.
             $this->db->transaction(function () use ($rows): void {
-                $this->db->createCommand()->insertBatch(table: $this->table, rows: $rows)->execute();
+                $this->refuseLost($this->db->createCommand()->insertBatch(table: $this->table, rows: $rows)->execute());
             });
         } catch (IntegrityException $failure) {
             if ($this->isDuplicateKey($failure)) {
@@ -203,6 +213,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
     #[\Override]
     public function requeue(OutboxMessage $message): bool
     {
+        $this->refuseNul([$message->getId()]);
+
         $updated = $this->db->createCommand()->update(
             table: $this->table,
             columns: $this->outcomeColumns(OutboxStatus::Pending, 0, null),
@@ -251,7 +263,11 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
     /**
      * Selects the candidate ids, updates them under a `status = 'pending'`
      * guard with a fresh token, and reads back what the token now marks. The
-     * `UPDATE` decides who got a row, so two workers never share one.
+     * `UPDATE` decides who got a row, so two workers never share one. When a
+     * rival took every candidate, the selection is repeated, up to 100 times:
+     * an empty answer means the queue had nothing ready, not that the race was
+     * lost. Inside the caller's transaction it is repeated up to five times,
+     * and there an empty answer may mean either.
      */
     #[\Override]
     public function claimReady(
@@ -261,6 +277,7 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         array $types = [],
         int $limit = 1000,
     ): array {
+        $this->refuseNul($types);
         $waitedLongEnough = $this->thresholdConditions($readyThresholds);
         // With no thresholds nothing is held back for its delay, and every
         // pending message qualifies: there is no condition to add.
@@ -278,7 +295,9 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         // thresholds and the age of a claim are measured by one clock
         $claimedAt = $this->mapper->formatDateTime($now);
 
-        return $this->db->transaction(function () use ($types, $limit, $ready, $claimedAt): array {
+        $alone = !$this->inTransaction();
+
+        return $this->db->transaction(function () use ($types, $limit, $ready, $claimedAt, $alone): array {
             $query = (new Query($this->db))
                 ->select('id')
                 ->from($this->table)
@@ -294,46 +313,78 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
                 $query->andWhere(['type' => $types]);
             }
 
-            // Rows another worker holds locked are skipped rather than waited
-            // for; the `status = 'pending'` guard on the UPDATE below still
-            // decides, so the token scheme is unchanged.
-            if ($this->skipLocked) {
-                $query->for('UPDATE SKIP LOCKED');
+            // Candidates chosen a moment ago may all have gone to a rival by
+            // the time the UPDATE runs. An empty answer would then say "the
+            // queue is empty" while it is not, so the choice is made again.
+            // Inside the caller's transaction the snapshot may never change,
+            // and repeating is pointless after a few rounds.
+            $rounds = $alone ? self::CLAIM_ROUNDS : self::CLAIM_ROUNDS_IN_A_TRANSACTION;
+
+            for ($round = 0; $round < $rounds; ++$round) {
+                $ids = $this->candidates($query, $alone);
+
+                if ($ids === []) {
+                    return [];
+                }
+
+                $token = bin2hex(random_bytes(8));
+
+                $this->db->createCommand()->update(
+                    table: $this->table,
+                    columns: [
+                        'status' => OutboxStatus::Processing->value,
+                        'claimed_by' => $token,
+                        'claimed_at' => $claimedAt,
+                    ],
+                    condition: ['id' => $ids, 'status' => OutboxStatus::Pending->value],
+                )->execute();
+
+                $rows = (new Query($this->db))
+                    ->from($this->table)
+                    ->where(condition: ['claimed_by' => $token, 'status' => OutboxStatus::Processing->value])
+                    ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
+                    ->all();
+
+                if ($rows === []) {
+                    continue;
+                }
+
+                $messages = [];
+
+                foreach ($rows as $row) {
+                    /** @var array<array-key, mixed> $row */
+                    $messages[] = $this->mapper->map(row: $row)->withClaimToken($token);
+                }
+
+                return $messages;
             }
 
-            $ids = $query->column();
-
-            if ($ids === []) {
-                return [];
-            }
-
-            $token = bin2hex(random_bytes(8));
-
-            $this->db->createCommand()->update(
-                table: $this->table,
-                columns: [
-                    'status' => OutboxStatus::Processing->value,
-                    'claimed_by' => $token,
-                    'claimed_at' => $claimedAt,
-                ],
-                condition: ['id' => $ids, 'status' => OutboxStatus::Pending->value],
-            )->execute();
-
-            $rows = (new Query($this->db))
-                ->from($this->table)
-                ->where(condition: ['claimed_by' => $token, 'status' => OutboxStatus::Processing->value])
-                ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
-                ->all();
-
-            $messages = [];
-
-            foreach ($rows as $row) {
-                /** @var array<array-key, mixed> $row */
-                $messages[] = $this->mapper->map(row: $row)->withClaimToken($token);
-            }
-
-            return $messages;
+            return [];
         }, $this->selectThenUpdateIsolation());
+    }
+
+    /**
+     * With `skipLocked` rows another worker holds locked are skipped rather
+     * than waited for; the `status = 'pending'` guard on the UPDATE of the
+     * claim still decides, so the token scheme is unchanged.
+     *
+     * Nothing unlocked is not nothing ready: to sort, MySQL and MariaDB may
+     * lock every row that matches, not only the LIMIT. So a claim that skipped
+     * everything looks again without the lock, and its UPDATE waits for that
+     * worker. Not inside the caller's transaction: its snapshot would be too
+     * old for it.
+     *
+     * @return array<array-key, mixed>
+     */
+    private function candidates(Query $query, bool $alone): array
+    {
+        if (!$this->skipLocked) {
+            return $query->column();
+        }
+
+        $unlocked = (clone $query)->for('UPDATE SKIP LOCKED')->column();
+
+        return $unlocked === [] && $alone ? $query->column() : $unlocked;
     }
 
     /**
@@ -378,11 +429,11 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             return;
         }
 
+        $ids = array_map(static fn(OutboxMessage $message): string => $message->getId(), $messages);
+        $this->refuseNul($ids);
+
         if ($this->deletePublished) {
-            $this->db->createCommand()->delete(
-                table: $this->table,
-                condition: ['id' => array_map(static fn(OutboxMessage $message): string => $message->getId(), $messages)],
-            )->execute();
+            $this->db->createCommand()->delete(table: $this->table, condition: ['id' => $ids])->execute();
 
             return;
         }
@@ -399,11 +450,11 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         }
 
         foreach ($batches as $attempts => $byStamp) {
-            foreach ($byStamp as $stamp => $ids) {
+            foreach ($byStamp as $stamp => $sameStamp) {
                 $this->db->createCommand()->update(
                     table: $this->table,
                     columns: $this->outcomeColumns(OutboxStatus::Published, $attempts, $stamp === '' ? null : $stamp),
-                    condition: ['id' => $ids],
+                    condition: ['id' => $sameStamp],
                 )->execute();
             }
         }
@@ -429,6 +480,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
     #[\Override]
     public function getById(string $id): ?OutboxMessage
     {
+        $this->refuseNul([$id]);
+
         $row = (new Query($this->db))
             ->from($this->table)
             ->where(condition: ['id' => $id])
@@ -473,9 +526,12 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      * Puts stale claims back to `Pending` so the next claim picks them up, and
      * returns how many rows were released.
      *
-     * Attempts are left untouched: the message was never actually attempted by
-     * the worker that died, and {@see \Rasuvaeff\Outbox\RetryPolicy} still
-     * caps how many times it can come back.
+     * Attempts are left untouched: the row does not say whether the worker
+     * died before, during or after the delivery. So
+     * {@see \Rasuvaeff\Outbox\RetryPolicy} does not cap these returns: a
+     * message that kills its worker every time comes back for ever, and holds
+     * up the messages claimed with it. Fail it by hand with
+     * {@see self::markFailed()}.
      *
      * Run it from a cron or a supervisor hook with a threshold comfortably
      * longer than the slowest batch — releasing a claim a live worker still
@@ -547,6 +603,7 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             return 0;
         }
 
+        $this->refuseNul([...$aggregateIds, ...$types]);
         $condition = ['aggregate_id' => $aggregateIds];
 
         if ($types !== []) {
@@ -573,6 +630,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      */
     private function settle(OutboxMessage $message, OutboxStatus $status, array $condition): bool
     {
+        $this->refuseNul([$message->getId()]);
+
         $updated = $this->db->createCommand()->update(
             table: $this->table,
             columns: $this->outcomeColumns($status, $message->getAttempts(), $this->stamp($message)),
@@ -605,6 +664,42 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         return $lastAttemptAt === null ? null : $this->mapper->formatDateTime($lastAttemptAt);
     }
 
+    /**
+     * PostgreSQL has no NUL byte in a text value, and libpq takes a parameter
+     * as a C string: what follows the byte would be dropped without an error,
+     * and a payload, an id or an aggregate id would become another one.
+     *
+     * @param array<array-key, string> $values
+     *
+     * @throws \InvalidArgumentException when a value has a NUL byte and the database is PostgreSQL
+     */
+    private function refuseNul(array $values): void
+    {
+        if ($this->db->getDriverName() !== 'pgsql') {
+            return;
+        }
+
+        foreach ($values as $value) {
+            if (str_contains($value, "\0")) {
+                throw new \InvalidArgumentException('PostgreSQL cannot hold a NUL byte in a text value');
+            }
+        }
+    }
+
+    /**
+     * With emulated prepares pdo_pgsql answers a value that is not valid UTF-8
+     * with false instead of an error, and yiisoft/db does not look at the
+     * answer. On PostgreSQL an insert or an upsert always counts its rows,
+     * so none means that nothing was stored. MySQL counts none for an upsert
+     * that changes nothing.
+     */
+    private function refuseLost(int $affected): void
+    {
+        if ($affected < 1 && $this->db->getDriverName() === 'pgsql') {
+            throw new \RuntimeException('PostgreSQL did not store the outbox message');
+        }
+    }
+
     private function inTransaction(): bool
     {
         return $this->db->getTransaction()?->isActive() === true;
@@ -617,6 +712,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      */
     private function findByStatus(OutboxStatus $status, array $types, int $limit): array
     {
+        $this->refuseNul($types);
+
         $query = (new Query($this->db))
             ->from($this->table)
             ->where(condition: ['status' => $status->value])
@@ -722,6 +819,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      */
     private function toColumns(OutboxMessage $message): array
     {
+        $this->refuseNul([$message->getId(), $message->getType(), $message->getPayload(), $message->getAggregateId() ?? '']);
+
         return [
             'id' => $message->getId(),
             'type' => $message->getType(),

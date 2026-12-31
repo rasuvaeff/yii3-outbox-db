@@ -39,6 +39,8 @@ composer require rasuvaeff/yii3-outbox-db
   claim's id select `FOR UPDATE SKIP LOCKED`, so concurrent workers take
   disjoint rows without waiting on each other's locks. MySQL 8+/PostgreSQL
   9.5+; SQLite throws `NotSupportedException` at claim time.
+- `claimReady()` chooses again when rivals took every candidate (100 rounds, 5
+  inside the caller's transaction): outside one, `[]` means nothing was ready.
 - `claimReady()`/`releaseStaleClaims()` run their transaction as
   `READ COMMITTED` on the MySQL driver (MariaDB 11.6.2+ `innodb_snapshot_isolation`
   otherwise fails the guarded `UPDATE` with error 1020); not set inside an
@@ -101,7 +103,10 @@ composer require rasuvaeff/yii3-outbox-db
   the threshold (a `claimed_at` of NULL counts as stale), and putting them back
   to `Pending` without spending an attempt. This is the recovery path for a
   worker killed mid-batch — run it from cron with a threshold longer than the
-  slowest batch.
+  slowest batch. A message that kills its worker comes back for ever: take it
+  out with `markFailed($storage->getById($id))`.
+- On PostgreSQL a payload, id, type or aggregate id with a NUL byte throws
+  `InvalidArgumentException` (it would be cut there); base64 binary payloads.
 - Migrations: `M260611000000CreateOutboxTable`, then
   `M260820000000AddOutboxClaimedAt` (adds `claimed_at` + processing index;
   `down()` is MySQL/PostgreSQL only, SQLite cannot drop a column).

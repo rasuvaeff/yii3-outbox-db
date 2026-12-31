@@ -119,6 +119,11 @@ writes `priority` (see UPGRADE.md).
 
 #### Payload size
 
+PostgreSQL has no NUL byte in a text value and would cut the value there. A
+payload, id, type or aggregate id with one is refused with
+`InvalidArgumentException`. Encode binary data, `serialize()` of an object with
+private properties included, with `base64_encode()`.
+
 `payload` is `TEXT` on PostgreSQL and SQLite, where it is unbounded, and
 `LONGTEXT` on MySQL and MariaDB. There `TEXT` ends at 65,535 bytes, so
 `M261223000000WidenOutboxPayload` widens the column. What an unmigrated table
@@ -279,8 +284,10 @@ scheme is correct with any number of workers, but their claims serialise on
 row locks: a worker whose candidate rows overlap with another's waits for that
 transaction to finish (on MySQL up to `innodb_lock_wait_timeout`, 50 s by
 default) before it learns the rows are gone. With the flag the id select runs
-`FOR UPDATE SKIP LOCKED`, so a claim takes whatever is free at once and never
-waits on a sibling:
+`FOR UPDATE SKIP LOCKED`, so a claim takes whatever is free at once. It waits
+only when every ready row is locked: MySQL and MariaDB may lock more rows than
+the limit to sort them, so the claim then looks again without the lock. Inside
+your own transaction it does not, and may answer with an empty list:
 
 ```php
 new DbOutboxStorage(db: $connection, skipLocked: true);
@@ -290,6 +297,12 @@ new DbOutboxStorage(db: $connection, skipLocked: true);
 MySQL 8+ and PostgreSQL 9.5+ only. SQLite has no `FOR` clause and rejects the
 claim with `NotSupportedException` at query time — keep the flag off in a
 SQLite-backed test environment.
+
+**An empty answer means nothing was ready.** When another worker takes every
+row a claim has chosen, `claimReady()` chooses again, up to 100 times. Inside
+your own transaction it does so up to five times, because under REPEATABLE READ
+the transaction keeps seeing the same rows: there an empty answer may also mean
+that other workers were faster.
 
 **Isolation on MySQL and MariaDB.** `claimReady()` and
 `releaseStaleClaims()` select ids and then update them under a guard
@@ -329,6 +342,25 @@ afterwards; its `markPublished()` still lands. A `Processing` row with no timest
 it was left by a version predating the column or written by `save()` — which
 always clears `claimed_by` along with `claimed_at`. Neither row is held by a
 live claim, which is exactly what the missing `claimed_by` says.
+
+**A message that kills its worker.** `releaseStaleClaims()` spends no attempt,
+so the retry policy does not stop a message that brings its worker down every
+time, by memory for example. It comes back for ever, together with the messages
+claimed in the same batch. Its id keeps turning up in `findStaleClaims()`. Fail
+it by hand, then release the rest:
+
+```php
+$message = $storage->getById($id);
+
+if ($message !== null) {
+    $storage->markFailed($message);
+}
+
+$storage->releaseStaleClaims($threshold);
+```
+
+A smaller batch holds up fewer neighbours; with a batch of one only the message
+itself is left stale, which is how to find it.
 
 A growing `Processing` count still deserves an alert; now it also has a cure.
 `stats()` is how to read it without SQL:
