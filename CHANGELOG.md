@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.1 — 2026-12-31
+
+- **Fixed:** on SQLite a message saved while the database was locked ended in `DuplicateMessageException` when its payload had the text `UNIQUE constraint failed`. Only the answer of the driver is looked at now (#57).
+
 ## 4.0.0 — 2026-12-25
 
 See UPGRADE.md. No migration: the table is unchanged.

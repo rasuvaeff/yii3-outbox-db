@@ -72,8 +72,10 @@ final class DuplicateKeyDetectionTest
         yield 'pgsql: the state as a number' => ['pgsql', [23505, 7, ''], '', false];
         yield 'pgsql: the MySQL number' => ['pgsql', ['23000', 1062, ''], '', false];
         yield 'pgsql: no details' => ['pgsql', [], '', false];
-        yield 'sqlite: the primary key' => ['sqlite', ['23000', 19, ''], 'SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: outbox.id', true];
-        yield 'sqlite: NOT NULL' => ['sqlite', ['23000', 19, ''], 'SQLSTATE[23000]: Integrity constraint violation: 19 NOT NULL constraint failed: outbox.type', false];
+        yield 'sqlite: the primary key' => ['sqlite', ['23000', 19, 'UNIQUE constraint failed: outbox.id'], '', true];
+        yield 'sqlite: NOT NULL' => ['sqlite', ['23000', 19, 'NOT NULL constraint failed: outbox.type'], '', false];
+        yield 'sqlite: locked, the payload quotes a collision' => ['sqlite', ['HY000', 5, 'database is locked'], 'The SQL being executed was: INSERT ... UNIQUE constraint failed', false];
+        yield 'sqlite: details unknown' => ['sqlite', null, 'UNIQUE constraint failed', false];
     }
 
     /**
