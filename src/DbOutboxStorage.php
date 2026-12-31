@@ -105,10 +105,10 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             ));
         }
 
-        $this->db->createCommand()->upsert(
+        $this->refuseLost($this->db->createCommand()->upsert(
             table: $this->table,
             insertColumns: $this->toColumns(message: $message),
-        )->execute();
+        )->execute());
     }
 
     /**
@@ -151,7 +151,7 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             // the savepoint is also what keeps the caller's transaction
             // usable after the failed statement.
             $this->db->transaction(function () use ($rows): void {
-                $this->db->createCommand()->insertBatch(table: $this->table, rows: $rows)->execute();
+                $this->refuseLost($this->db->createCommand()->insertBatch(table: $this->table, rows: $rows)->execute());
             });
         } catch (IntegrityException $failure) {
             if ($this->isDuplicateKey($failure)) {
@@ -203,6 +203,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
     #[\Override]
     public function requeue(OutboxMessage $message): bool
     {
+        $this->refuseNul([$message->getId()]);
+
         $updated = $this->db->createCommand()->update(
             table: $this->table,
             columns: $this->outcomeColumns(OutboxStatus::Pending, 0, null),
@@ -261,6 +263,7 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         array $types = [],
         int $limit = 1000,
     ): array {
+        $this->refuseNul($types);
         $waitedLongEnough = $this->thresholdConditions($readyThresholds);
         // With no thresholds nothing is held back for its delay, and every
         // pending message qualifies: there is no condition to add.
@@ -378,11 +381,11 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             return;
         }
 
+        $ids = array_map(static fn(OutboxMessage $message): string => $message->getId(), $messages);
+        $this->refuseNul($ids);
+
         if ($this->deletePublished) {
-            $this->db->createCommand()->delete(
-                table: $this->table,
-                condition: ['id' => array_map(static fn(OutboxMessage $message): string => $message->getId(), $messages)],
-            )->execute();
+            $this->db->createCommand()->delete(table: $this->table, condition: ['id' => $ids])->execute();
 
             return;
         }
@@ -399,11 +402,11 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         }
 
         foreach ($batches as $attempts => $byStamp) {
-            foreach ($byStamp as $stamp => $ids) {
+            foreach ($byStamp as $stamp => $sameStamp) {
                 $this->db->createCommand()->update(
                     table: $this->table,
                     columns: $this->outcomeColumns(OutboxStatus::Published, $attempts, $stamp === '' ? null : $stamp),
-                    condition: ['id' => $ids],
+                    condition: ['id' => $sameStamp],
                 )->execute();
             }
         }
@@ -429,6 +432,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
     #[\Override]
     public function getById(string $id): ?OutboxMessage
     {
+        $this->refuseNul([$id]);
+
         $row = (new Query($this->db))
             ->from($this->table)
             ->where(condition: ['id' => $id])
@@ -473,9 +478,12 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      * Puts stale claims back to `Pending` so the next claim picks them up, and
      * returns how many rows were released.
      *
-     * Attempts are left untouched: the message was never actually attempted by
-     * the worker that died, and {@see \Rasuvaeff\Outbox\RetryPolicy} still
-     * caps how many times it can come back.
+     * Attempts are left untouched: the row does not say whether the worker
+     * died before, during or after the delivery. So
+     * {@see \Rasuvaeff\Outbox\RetryPolicy} does not cap these returns: a
+     * message that kills its worker every time comes back for ever, and holds
+     * up the messages claimed with it. Fail it by hand with
+     * {@see self::markFailed()}.
      *
      * Run it from a cron or a supervisor hook with a threshold comfortably
      * longer than the slowest batch — releasing a claim a live worker still
@@ -547,6 +555,7 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
             return 0;
         }
 
+        $this->refuseNul([...$aggregateIds, ...$types]);
         $condition = ['aggregate_id' => $aggregateIds];
 
         if ($types !== []) {
@@ -573,6 +582,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      */
     private function settle(OutboxMessage $message, OutboxStatus $status, array $condition): bool
     {
+        $this->refuseNul([$message->getId()]);
+
         $updated = $this->db->createCommand()->update(
             table: $this->table,
             columns: $this->outcomeColumns($status, $message->getAttempts(), $this->stamp($message)),
@@ -605,6 +616,42 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         return $lastAttemptAt === null ? null : $this->mapper->formatDateTime($lastAttemptAt);
     }
 
+    /**
+     * PostgreSQL has no NUL byte in a text value, and libpq takes a parameter
+     * as a C string: what follows the byte would be dropped without an error,
+     * and a payload, an id or an aggregate id would become another one.
+     *
+     * @param array<array-key, string> $values
+     *
+     * @throws \InvalidArgumentException when a value has a NUL byte and the database is PostgreSQL
+     */
+    private function refuseNul(array $values): void
+    {
+        if ($this->db->getDriverName() !== 'pgsql') {
+            return;
+        }
+
+        foreach ($values as $value) {
+            if (str_contains($value, "\0")) {
+                throw new \InvalidArgumentException('PostgreSQL cannot hold a NUL byte in a text value');
+            }
+        }
+    }
+
+    /**
+     * With emulated prepares pdo_pgsql answers a value that is not valid UTF-8
+     * with false instead of an error, and yiisoft/db does not look at the
+     * answer. On PostgreSQL an insert or an upsert always counts its rows,
+     * so none means that nothing was stored. MySQL counts none for an upsert
+     * that changes nothing.
+     */
+    private function refuseLost(int $affected): void
+    {
+        if ($affected < 1 && $this->db->getDriverName() === 'pgsql') {
+            throw new \RuntimeException('PostgreSQL did not store the outbox message');
+        }
+    }
+
     private function inTransaction(): bool
     {
         return $this->db->getTransaction()?->isActive() === true;
@@ -617,6 +664,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      */
     private function findByStatus(OutboxStatus $status, array $types, int $limit): array
     {
+        $this->refuseNul($types);
+
         $query = (new Query($this->db))
             ->from($this->table)
             ->where(condition: ['status' => $status->value])
@@ -722,6 +771,8 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
      */
     private function toColumns(OutboxMessage $message): array
     {
+        $this->refuseNul([$message->getId(), $message->getType(), $message->getPayload(), $message->getAggregateId() ?? '']);
+
         return [
             'id' => $message->getId(),
             'type' => $message->getType(),

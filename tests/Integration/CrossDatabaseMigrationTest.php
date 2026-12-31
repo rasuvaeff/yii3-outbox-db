@@ -116,6 +116,7 @@ final class CrossDatabaseMigrationTest
             $this->claimSurvivesACandidateChangedAfterItsSelect($database, $db);
             $this->priorityOrdersTheClaim($db);
             $this->aCollidingBatchIsUndoneAloneInsideATransaction($db);
+            $this->aNulByteIsKeptOrRefusedButNeverCut($database, $db);
 
             $addPriority->down($builder);
             Assert::null($db->getTableSchema('outbox', true)?->getColumn('priority'));
@@ -443,6 +444,24 @@ final class CrossDatabaseMigrationTest
         Assert::same(\count($storage->claimReady(new \DateTimeImmutable('2026-06-11 12:10:00'), [1 => new \DateTimeImmutable('2026-06-11 12:10:00')], 3, types: ['Order.Created'], limit: 5)), 1);
 
         $db->createCommand()->delete('outbox')->execute();
+    }
+
+    /**
+     * PostgreSQL alone cuts a text at the NUL byte, so there it is refused.
+     */
+    private function aNulByteIsKeptOrRefusedButNeverCut(string $database, ConnectionInterface $db): void
+    {
+        $storage = new DbOutboxStorage(db: $db);
+        $refused = false;
+
+        try {
+            $storage->save($this->message('nul', '2026-06-11 12:00:00', payload: "a\0b"));
+        } catch (\InvalidArgumentException) {
+            $refused = true;
+        }
+
+        Assert::same($refused, $database === 'pgsql');
+        Assert::same($storage->getById('nul')?->getPayload(), $refused ? null : "a\0b");
     }
 
     private function message(string $id, string $createdAt, int $priority = 0, string $payload = '{"experiment":"x"}'): OutboxMessage

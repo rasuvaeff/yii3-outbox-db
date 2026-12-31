@@ -119,6 +119,11 @@ writes `priority` (see UPGRADE.md).
 
 #### Payload size
 
+PostgreSQL has no NUL byte in a text value and would cut the value there. A
+payload, id, type or aggregate id with one is refused with
+`InvalidArgumentException`. Encode binary data, `serialize()` of an object with
+private properties included, with `base64_encode()`.
+
 `payload` is `TEXT` on PostgreSQL and SQLite, where it is unbounded, and
 `LONGTEXT` on MySQL and MariaDB. There `TEXT` ends at 65,535 bytes, so
 `M261223000000WidenOutboxPayload` widens the column. What an unmigrated table
@@ -329,6 +334,25 @@ afterwards; its `markPublished()` still lands. A `Processing` row with no timest
 it was left by a version predating the column or written by `save()` — which
 always clears `claimed_by` along with `claimed_at`. Neither row is held by a
 live claim, which is exactly what the missing `claimed_by` says.
+
+**A message that kills its worker.** `releaseStaleClaims()` spends no attempt,
+so the retry policy does not stop a message that brings its worker down every
+time, by memory for example. It comes back for ever, together with the messages
+claimed in the same batch. Its id keeps turning up in `findStaleClaims()`. Fail
+it by hand, then release the rest:
+
+```php
+$message = $storage->getById($id);
+
+if ($message !== null) {
+    $storage->markFailed($message);
+}
+
+$storage->releaseStaleClaims($threshold);
+```
+
+A smaller batch holds up fewer neighbours; with a batch of one only the message
+itself is left stale, which is how to find it.
 
 A growing `Processing` count still deserves an alert; now it also has a cure.
 `stats()` is how to read it without SQL:
