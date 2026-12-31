@@ -15,6 +15,7 @@ use Rasuvaeff\Yii3OutboxDb\Migration\M260820000000AddOutboxClaimedAt;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261003000000AddOutboxPriority;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261223000000WidenOutboxPayload;
 use Rasuvaeff\Yii3OutboxDb\Migration\M261225000000CompareOutboxKeysByBytes;
+use Rasuvaeff\Yii3OutboxDb\Tests\Support\StatementHook;
 use Testo\Assert;
 use Testo\Codecov\CoversNothing;
 use Testo\Test;
@@ -113,6 +114,7 @@ final class CrossDatabaseMigrationTest
             Assert::same($storage->deleteByStatus(OutboxStatus::Published, new \DateTimeImmutable('2026-06-11 12:00:30')), 1);
 
             $this->skipLockedClaimsAroundAConcurrentLock($database, $db);
+            $this->aClaimThatSkippedEverythingLooksAgainWithoutTheLock($database, $db);
             $this->claimSurvivesACandidateChangedAfterItsSelect($database, $db);
             $this->priorityOrdersTheClaim($db);
             $this->aCollidingBatchIsUndoneAloneInsideATransaction($db);
@@ -220,6 +222,43 @@ final class CrossDatabaseMigrationTest
 
         $afterUnlock = $storage->claimReady(new \DateTimeImmutable('now', new \DateTimeZone('UTC')), [], 1000, limit: 10);
         Assert::same(array_map(static fn(OutboxMessage $m): string => $m->getId(), $afterUnlock), ['locked']);
+    }
+
+    /**
+     * Another worker holds every ready row and lets go right before the second
+     * look. Inside the caller's transaction there is no second look.
+     */
+    private function aClaimThatSkippedEverythingLooksAgainWithoutTheLock(string $database, ConnectionInterface $db): void
+    {
+        $db->createCommand()->delete('outbox')->execute();
+        $storage = new DbOutboxStorage(db: $db, skipLocked: true);
+        $storage->saveBatch([$this->message('m-1', '2026-06-11 12:00:00'), $this->message('m-2', '2026-06-11 12:01:00')]);
+        $now = new \DateTimeImmutable('2026-06-11 12:10:00');
+
+        $other = $this->connection($database);
+        $other->open();
+        $lock = $other->beginTransaction();
+
+        try {
+            Assert::count((new Query($other))->select('id')->from('outbox')->for('UPDATE')->column(), 2);
+
+            $own = $db->beginTransaction();
+            Assert::same($storage->claimReady($now, [], 1000), []);
+            $own->rollBack();
+
+            $selects = 0;
+            $db->setProfiler(new StatementHook(static function (string $sql) use (&$selects, $lock): void {
+                if (str_starts_with($sql, 'SELECT') && str_contains($sql, 'LIMIT') && ++$selects === 2) {
+                    $lock->rollBack();
+                }
+            }));
+
+            Assert::count($storage->claimReady($now, [], 1000), 2);
+            Assert::same($selects, 2);
+        } finally {
+            $db->setProfiler(null);
+            $other->close();
+        }
     }
 
     /**

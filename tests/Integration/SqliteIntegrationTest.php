@@ -11,6 +11,7 @@ use Rasuvaeff\Yii3OutboxDb\Exception\InvalidOutboxRowException;
 use Rasuvaeff\Yii3OutboxDb\Exception\OutboxWriteOutsideTransactionException;
 use Rasuvaeff\Yii3OutboxDb\Tests\Support\CountingProfiler;
 use Rasuvaeff\Yii3OutboxDb\Tests\Support\RowChangingProfiler;
+use Rasuvaeff\Yii3OutboxDb\Tests\Support\StatementHook;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Data\DataProvider;
@@ -1054,6 +1055,80 @@ final class SqliteIntegrationTest
         Assert::true($profiler->fired);
         Assert::same($released, 0);
         Assert::same($storage->getById('a')?->getStatus(), OutboxStatus::Published);
+    }
+
+    public function aClaimChoosesAgainWhenARivalTookEveryCandidate(): void
+    {
+        $storage = $this->storageHolding(150);
+        $selects = $this->letARivalTakeTheHead(times: 99);
+
+        Assert::count($this->claim($storage, limit: 1), 1);
+        Assert::same($selects(), 100);
+    }
+
+    public function aClaimGivesUpAfterAHundredLostRounds(): void
+    {
+        $storage = $this->storageHolding(150);
+        $selects = $this->letARivalTakeTheHead(times: 200);
+
+        Assert::same($this->claim($storage, limit: 1), []);
+        Assert::same($selects(), 100);
+    }
+
+    /**
+     * Under REPEATABLE READ the snapshot of the caller's transaction shows the
+     * same rows in every round.
+     */
+    public function insideTheCallersTransactionAClaimGivesUpAfterFiveLostRounds(): void
+    {
+        $storage = $this->storageHolding(150);
+        $selects = $this->letARivalTakeTheHead(times: 200);
+        $transaction = $this->db->beginTransaction();
+
+        Assert::same($this->claim($storage, limit: 1), []);
+        Assert::same($selects(), 5);
+        $transaction->rollBack();
+    }
+
+    /**
+     * Before each of the next `$times` claiming `UPDATE`s a rival takes the row
+     * at the head of the queue.
+     *
+     * @return \Closure(): int how many times candidates were chosen; ends the race
+     */
+    private function letARivalTakeTheHead(int $times): \Closure
+    {
+        $selects = 0;
+        $this->db->setProfiler(new StatementHook(function (string $sql) use (&$times, &$selects): void {
+            if (str_starts_with($sql, 'SELECT') && str_contains($sql, 'LIMIT')) {
+                ++$selects;
+            }
+
+            if ($times > 0 && str_starts_with($sql, 'UPDATE')) {
+                --$times;
+                $this->db->createCommand(
+                    "UPDATE outbox SET status = 'processing', claimed_by = 'rival', claimed_at = '2026-08-20 10:00:00'"
+                    . " WHERE id = (SELECT id FROM outbox WHERE status = 'pending' ORDER BY created_at LIMIT 1)",
+                )->execute();
+            }
+        }));
+
+        return function () use (&$selects): int {
+            $this->db->setProfiler(null);
+
+            return $selects;
+        };
+    }
+
+    private function storageHolding(int $count): DbOutboxStorage
+    {
+        $storage = $this->createStorage(now: '2026-08-20 10:00:00');
+        $storage->saveBatch(array_map(
+            fn(int $i): OutboxMessage => $this->pending(id: 'm-' . $i, type: 'ab.exposure', createdAt: '2026-08-20 09:00:00'),
+            range(1, $count),
+        ));
+
+        return $storage;
     }
 
     public function twoConnectionsNeverClaimTheSameMessage(): void

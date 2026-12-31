@@ -284,8 +284,10 @@ scheme is correct with any number of workers, but their claims serialise on
 row locks: a worker whose candidate rows overlap with another's waits for that
 transaction to finish (on MySQL up to `innodb_lock_wait_timeout`, 50 s by
 default) before it learns the rows are gone. With the flag the id select runs
-`FOR UPDATE SKIP LOCKED`, so a claim takes whatever is free at once and never
-waits on a sibling:
+`FOR UPDATE SKIP LOCKED`, so a claim takes whatever is free at once. It waits
+only when every ready row is locked: MySQL and MariaDB may lock more rows than
+the limit to sort them, so the claim then looks again without the lock. Inside
+your own transaction it does not, and may answer with an empty list:
 
 ```php
 new DbOutboxStorage(db: $connection, skipLocked: true);
@@ -295,6 +297,12 @@ new DbOutboxStorage(db: $connection, skipLocked: true);
 MySQL 8+ and PostgreSQL 9.5+ only. SQLite has no `FOR` clause and rejects the
 claim with `NotSupportedException` at query time — keep the flag off in a
 SQLite-backed test environment.
+
+**An empty answer means nothing was ready.** When another worker takes every
+row a claim has chosen, `claimReady()` chooses again, up to 100 times. Inside
+your own transaction it does so up to five times, because under REPEATABLE READ
+the transaction keeps seeing the same rows: there an empty answer may also mean
+that other workers were faster.
 
 **Isolation on MySQL and MariaDB.** `claimReady()` and
 `releaseStaleClaims()` select ids and then update them under a guard

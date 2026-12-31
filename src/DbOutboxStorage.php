@@ -40,7 +40,8 @@ use Yiisoft\Db\Transaction\TransactionInterface;
  *
  * With `skipLocked: true` the claim selects its candidate ids with
  * `FOR UPDATE SKIP LOCKED`, so two workers claiming at once take disjoint rows
- * without one waiting on the other's row locks. MySQL 8+ and PostgreSQL 9.5+
+ * without one waiting on the other's row locks. Only a claim that found every
+ * ready row locked looks again without it, and waits. MySQL 8+ and PostgreSQL 9.5+
  * only: SQLite has no `FOR` clause and rejects the claim at query time.
  *
  * With `requireTransaction: true` {@see self::save()} and
@@ -55,6 +56,15 @@ use Yiisoft\Db\Transaction\TransactionInterface;
  */
 final readonly class DbOutboxStorage implements ManageableStorageInterface
 {
+    /**
+     * How many times {@see self::claimReady()} chooses candidates before it
+     * gives up on a queue where rivals take every one of them first.
+     */
+    private const int CLAIM_ROUNDS = 100;
+
+    /** The same inside the caller's transaction, where the snapshot may stand still. */
+    private const int CLAIM_ROUNDS_IN_A_TRANSACTION = 5;
+
     private const int MYSQL_DUPLICATE_ENTRY = 1062;
 
     private const string PGSQL_UNIQUE_VIOLATION = '23505';
@@ -253,7 +263,11 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
     /**
      * Selects the candidate ids, updates them under a `status = 'pending'`
      * guard with a fresh token, and reads back what the token now marks. The
-     * `UPDATE` decides who got a row, so two workers never share one.
+     * `UPDATE` decides who got a row, so two workers never share one. When a
+     * rival took every candidate, the selection is repeated, up to 100 times:
+     * an empty answer means the queue had nothing ready, not that the race was
+     * lost. Inside the caller's transaction it is repeated up to five times,
+     * and there an empty answer may mean either.
      */
     #[\Override]
     public function claimReady(
@@ -281,7 +295,9 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
         // thresholds and the age of a claim are measured by one clock
         $claimedAt = $this->mapper->formatDateTime($now);
 
-        return $this->db->transaction(function () use ($types, $limit, $ready, $claimedAt): array {
+        $alone = !$this->inTransaction();
+
+        return $this->db->transaction(function () use ($types, $limit, $ready, $claimedAt, $alone): array {
             $query = (new Query($this->db))
                 ->select('id')
                 ->from($this->table)
@@ -297,46 +313,78 @@ final readonly class DbOutboxStorage implements ManageableStorageInterface
                 $query->andWhere(['type' => $types]);
             }
 
-            // Rows another worker holds locked are skipped rather than waited
-            // for; the `status = 'pending'` guard on the UPDATE below still
-            // decides, so the token scheme is unchanged.
-            if ($this->skipLocked) {
-                $query->for('UPDATE SKIP LOCKED');
+            // Candidates chosen a moment ago may all have gone to a rival by
+            // the time the UPDATE runs. An empty answer would then say "the
+            // queue is empty" while it is not, so the choice is made again.
+            // Inside the caller's transaction the snapshot may never change,
+            // and repeating is pointless after a few rounds.
+            $rounds = $alone ? self::CLAIM_ROUNDS : self::CLAIM_ROUNDS_IN_A_TRANSACTION;
+
+            for ($round = 0; $round < $rounds; ++$round) {
+                $ids = $this->candidates($query, $alone);
+
+                if ($ids === []) {
+                    return [];
+                }
+
+                $token = bin2hex(random_bytes(8));
+
+                $this->db->createCommand()->update(
+                    table: $this->table,
+                    columns: [
+                        'status' => OutboxStatus::Processing->value,
+                        'claimed_by' => $token,
+                        'claimed_at' => $claimedAt,
+                    ],
+                    condition: ['id' => $ids, 'status' => OutboxStatus::Pending->value],
+                )->execute();
+
+                $rows = (new Query($this->db))
+                    ->from($this->table)
+                    ->where(condition: ['claimed_by' => $token, 'status' => OutboxStatus::Processing->value])
+                    ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
+                    ->all();
+
+                if ($rows === []) {
+                    continue;
+                }
+
+                $messages = [];
+
+                foreach ($rows as $row) {
+                    /** @var array<array-key, mixed> $row */
+                    $messages[] = $this->mapper->map(row: $row)->withClaimToken($token);
+                }
+
+                return $messages;
             }
 
-            $ids = $query->column();
-
-            if ($ids === []) {
-                return [];
-            }
-
-            $token = bin2hex(random_bytes(8));
-
-            $this->db->createCommand()->update(
-                table: $this->table,
-                columns: [
-                    'status' => OutboxStatus::Processing->value,
-                    'claimed_by' => $token,
-                    'claimed_at' => $claimedAt,
-                ],
-                condition: ['id' => $ids, 'status' => OutboxStatus::Pending->value],
-            )->execute();
-
-            $rows = (new Query($this->db))
-                ->from($this->table)
-                ->where(condition: ['claimed_by' => $token, 'status' => OutboxStatus::Processing->value])
-                ->orderBy(['priority' => SORT_DESC, 'created_at' => SORT_ASC])
-                ->all();
-
-            $messages = [];
-
-            foreach ($rows as $row) {
-                /** @var array<array-key, mixed> $row */
-                $messages[] = $this->mapper->map(row: $row)->withClaimToken($token);
-            }
-
-            return $messages;
+            return [];
         }, $this->selectThenUpdateIsolation());
+    }
+
+    /**
+     * With `skipLocked` rows another worker holds locked are skipped rather
+     * than waited for; the `status = 'pending'` guard on the UPDATE of the
+     * claim still decides, so the token scheme is unchanged.
+     *
+     * Nothing unlocked is not nothing ready: to sort, MySQL and MariaDB may
+     * lock every row that matches, not only the LIMIT. So a claim that skipped
+     * everything looks again without the lock, and its UPDATE waits for that
+     * worker. Not inside the caller's transaction: its snapshot would be too
+     * old for it.
+     *
+     * @return array<array-key, mixed>
+     */
+    private function candidates(Query $query, bool $alone): array
+    {
+        if (!$this->skipLocked) {
+            return $query->column();
+        }
+
+        $unlocked = (clone $query)->for('UPDATE SKIP LOCKED')->column();
+
+        return $unlocked === [] && $alone ? $query->column() : $unlocked;
     }
 
     /**
